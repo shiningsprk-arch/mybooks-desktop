@@ -1,0 +1,90 @@
+# -*- coding: utf-8 -*-
+"""shim 读门面冒烟：对夹具书库（library76 副本）跑关键读路径。
+
+环境门槛（缺则 skip）：
+- SPIKE_LIB_DIR 指向夹具库（默认 _spike-lib/library76 存在即跑）
+- 本机有 calibre bin（SHIM_CALIBRE_BIN / D:\download\calibre）
+"""
+import os
+import sys
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "shim"))
+
+from calibre.db.legacy import LibraryDatabase  # noqa: E402
+
+_LIB = os.environ.get(
+    "SPIKE_LIB_DIR",
+    os.path.join(os.path.dirname(REPO), "_spike-lib", "library76"),
+)
+pytestmark = pytest.mark.skipif(
+    not os.path.exists(os.path.join(_LIB, "metadata.db")),
+    reason=f"夹具书库不存在：{_LIB}",
+)
+
+
+@pytest.fixture(scope="module")
+def db():
+    db = LibraryDatabase(_LIB)
+    yield db
+    db.channel.stop_server()
+    db.close()
+
+
+def test_gdad_shape(db):
+    books = db.get_data_as_dict()
+    assert len(books) >= 14
+    b = books[0]
+    for key in ("id", "title", "authors", "tags", "rating", "timestamp",
+                "available_formats", "cover", "size"):
+        assert key in b, key
+    # 自定义列以 colnum int 为键且全部出现
+    colnums = [k for k in b if isinstance(k, int)]
+    assert len(colnums) == 9
+    # sort 顺序默认行序（id 升）
+    ids = [x["id"] for x in books]
+    assert ids == sorted(ids)
+
+
+def test_custom_column_seed(db):
+    books = db.get_data_as_dict(ids=[1])
+    b = books[0]
+    assert b[1] == "测试分类甲"  # #category colnum=1
+    assert b[3] == 3  # #book_count colnum=3
+    assert b[4] == 1  # #book_type colnum=4
+    assert b[8] == "译甲&译乙"  # #translators colnum=8
+
+
+def test_search_passthrough(db):
+    db.channel.ensure_server()
+    assert 1 in db.search_getting_ids('#category:"=测试分类甲"', "")
+    assert db.search_getting_ids("foo:::bar", "") == set()  # 非法=空集不报错
+
+
+def test_sort_stable_desc(db):
+    db.sort(field="timestamp", ascending=False)
+    ids = [b["id"] for b in db.get_data_as_dict()]
+    assert ids[:2] == [14, 15]  # 真值锚点：同秒组稳定序
+    db.sort(field="timestamp", ascending=True)
+
+
+def test_get_custom_and_formats(db):
+    assert db.get_custom(1, label="category", index_is_id=True) == "测试分类甲"
+    assert db.formats(1, index_is_id=True) == "EPUB"
+    path = db.format_abspath(1, "EPUB", index_is_id=True)
+    assert path and os.path.exists(path)
+
+
+def test_field_metadata(db):
+    fm = db.field_metadata
+    assert "#category" in fm
+    assert fm["#category"]["colnum"] == 1
+    assert len(fm.sortable_field_keys()) == 35
+
+
+def test_books_with_same_title(db):
+    mi = db.get_metadata(1, index_is_id=True)
+    same = db.books_with_same_title(mi)
+    assert 1 in same
