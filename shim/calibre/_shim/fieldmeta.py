@@ -67,3 +67,10 @@ class FieldMetadata(dict):
     def is_custom_field(self, key):
         m = self.get(key)
         return bool(m and m.get("is_custom"))
+
+    def is_ignorable_field(self, key):
+        """真值（7.6 探针）：自定义列（# 开头）为 ignorable，标准字段均否。"""
+        return str(key).startswith("#")
+
+    def ignorable_field_keys(self):
+        return [k for k in self if self.is_ignorable_field(k)]

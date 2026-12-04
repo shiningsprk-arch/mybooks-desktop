@@ -97,16 +97,21 @@ class LibraryDatabase:
             d["last_modified"] = _local(_parse_dt(row[fmap["last_modified"]]))
             d["uuid"] = row[fmap["uuid"]]
             d["size"] = row[fmap["size"]]
-            d["cover"] = path + "/cover.jpg" if row[fmap["cover"]] else None
+            # 真 calibre gdad 的 cover/fmt_* 是**绝对路径**（对拍归一化掩盖了这点，
+            # mybooks UniversalBookDownload/Formatter 直接 os.path.isfile 使用）
+            cover_abs = os.path.join(lib, path, "cover.jpg")
+            d["cover"] = cover_abs if row[fmap["cover"]] else None
             rel_paths = []
             for f in fmts:
                 name = names.get(f)
                 if name:
                     rel_paths.append("%s/%s.%s" % (path, name, f.lower()))
-            d["formats"] = rel_paths
+            abs_paths = [os.path.join(lib, rel.replace("/", os.sep))
+                         for rel in rel_paths]
+            d["formats"] = abs_paths
             d["available_formats"] = fmts
-            for f, rel in zip(fmts, rel_paths):
-                d["fmt_" + f.lower()] = rel
+            for f, ab in zip(fmts, abs_paths):
+                d["fmt_" + f.lower()] = ab
             # 自定义列：int colnum 键（全部出现，空为 None）
             for key, meta in custom.items():
                 colnum = int(meta["colnum"])
@@ -116,7 +121,42 @@ class LibraryDatabase:
 
     # ---- Metadata / 同名 ----
 
-    def get_metadata(self, book_id, index_is_id=False, *args, **kwargs):
+    def has_id(self, book_id):
+        return self.new_api.has_id(book_id)
+
+    # ---- 统计面（_library_stats 消费；真 calibre legacy 同名方法） ----
+
+    def count(self):
+        rows = self.channel.sql("SELECT COUNT(*) FROM books")
+        return rows[0][0] if rows else 0
+
+    def _names(self, table, column="name"):
+        try:
+            return [r[0] for r in self.channel.sql(
+                "SELECT %s FROM %s ORDER BY %s" % (column, table, column))]
+        except Exception:
+            return []
+
+    def all_authors(self):
+        return self._names("authors")
+
+    def all_tags(self):
+        return self._names("tags")
+
+    def all_publishers(self):
+        return self._names("publishers")
+
+    def all_series(self):
+        return self._names("series")
+
+    def all_languages(self):
+        try:
+            return [r[0] for r in self.channel.sql(
+                "SELECT lang_code FROM languages ORDER BY lang_code")]
+        except Exception:
+            return []
+
+    def get_metadata(self, book_id, index_is_id=False, get_cover=False, **kwargs):
         from ..ebooks.metadata.book.base import Metadata
 
         bid = int(book_id) if index_is_id else self._id_from_index(book_id)
@@ -158,6 +198,13 @@ class LibraryDatabase:
         mi.path = rows[fmap["path"]]
         # 真值：get_metadata 不回填 book_id（7.6 行为，保持一致）
         mi.book_id = None
+        if get_cover:
+            from ..utils.mimetype import guess_type
+
+            data = self.cover(bid, index_is_id=True)
+            if data:
+                fmt = guess_type("x.jpg")
+                mi.cover_data = ("jpeg", data)
         return mi
 
     def books_with_same_title(self, mi):
@@ -215,6 +262,13 @@ class LibraryDatabase:
         rows = self.channel.sql("SELECT MAX(last_modified) FROM books")
         dt = _parse_dt(rows[0][0]) if rows and rows[0][0] else None
         return dt or datetime.datetime(101, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def sizeof_format(self, book_id, fmt, index_is_id=False):
+        """单格式字节数（BookFormatter.get_files 消费）。"""
+        rows = self.channel.sql(
+            "SELECT uncompressed_size FROM data WHERE book=? AND format=?",
+            (int(book_id), str(fmt).upper()))
+        return rows[0][0] if rows else 0
 
     def formats(self, book_id, index_is_id=False):
         fmts = self.new_api.formats(int(book_id))
@@ -277,6 +331,9 @@ class LibraryDatabase:
         self.data.invalidate()
 
     # ---- 写路径占位（Phase 2） ----
+
+    def set_metadata(self, *a, **kw):
+        raise NotImplementedError("shim 写路径 Phase 2")
 
     def delete_book(self, *a, **kw):
         raise NotImplementedError("shim 写路径 Phase 2")

@@ -76,7 +76,8 @@ def get_categories(channel, field_metadata):
         ch, "authors", "authors", "books_authors_link", "author",
         with_avg_rating=True)
     out["languages"] = _category_from_table(
-        ch, "languages", "languages", "books_languages_link", "lang_code")
+        ch, "languages", "languages", "books_languages_link", "lang_code",
+        name_col="lang_code")
     out["series"] = _category_from_table(
         ch, "series", "series", "books_series_link", "series")
     out["formats"] = _formats_category(ch)
@@ -114,13 +115,12 @@ def _identifiers_category(ch):
 
 
 def _category_from_table(ch, category, table, link_table, fk_col,
-                         with_avg_rating=False):
-    from .channel import get_channel as _gc  # noqa: F401
+                         with_avg_rating=False, name_col="name"):
     from ..utils.icu import sort_key as _sk
 
     try:
         rows = ch.sql(
-            f"SELECT t.id, t.name, COUNT(DISTINCT l.book) FROM {table} t "
+            f"SELECT t.id, t.{name_col}, COUNT(DISTINCT l.book) FROM {table} t "
             f"JOIN {link_table} l ON l.{fk_col} = t.id "
             f"GROUP BY t.id")
     except Exception:

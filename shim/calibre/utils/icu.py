@@ -15,6 +15,13 @@ def sort_key(s):
     return unicodedata.normalize("NFC", str(s)).casefold().encode("utf-8", "replace")
 
 
+def lower(s):
+    """calibre.utils.icu.lower：ICU 小写（无 ICU 时用 casefold 兜底）。"""
+    if s is None:
+        return ""
+    return unicodedata.normalize("NFC", str(s)).casefold()
+
+
 def collator():
     return None
 

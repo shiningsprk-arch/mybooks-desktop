@@ -5,6 +5,7 @@
 nowf 返回本地 aware；fromtimestamp(epoch) 返回 UTC aware。
 """
 import datetime
+import time
 
 UTC = datetime.timezone.utc
 LOCAL = datetime.datetime.now().astimezone().tzinfo
@@ -41,6 +42,18 @@ def as_utc(x, assume_utc=False, as_utc=True):
 
 def local_tz():
     return LOCAL
+
+
+def as_local_time(dt):
+    """UTC/naive → 本地时区 aware（固定偏移，避免 Windows 远古日期 OSError）。"""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    off = -time.timezone
+    if time.daylight and time.localtime().tm_isdst:
+        off += 3600
+    return dt.astimezone(datetime.timezone(datetime.timedelta(seconds=off)))
 
 
 def isoformat(x):

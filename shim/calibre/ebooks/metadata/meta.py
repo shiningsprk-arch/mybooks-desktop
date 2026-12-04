@@ -47,7 +47,8 @@ def _parse_get_output(text):
     return fields
 
 
-def get_metadata(stream, stream_type="", use_libmspack=True):
+def get_metadata(stream, stream_type="", use_libmspack=True,
+                 use_libprs_metadata=True, **kwargs):
     """返回 Metadata；stream 支持路径或 file-like（落临时文件走 CLI）。"""
     if hasattr(stream, "read"):
         fd, path = tempfile.mkstemp(suffix="." + (stream_type or "bin").lstrip("."))

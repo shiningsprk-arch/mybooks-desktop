@@ -39,6 +39,32 @@ class DB:
         self.prefs = PrefsFacade(self.channel)
 
     @property
+    def dbpath(self):
+        """metadata.db 绝对路径（mybooks base.library_version 的 stat 对象）。"""
+        import os
+
+        return os.path.join(self.library_path, "metadata.db")
+
+    def construct_path_name(self, book_id, title, author):
+        """默认书库目录名（calibre utf8 模式口径：保留 Unicode，仅替换非法字符）。
+        mybooks 启动期会按 BOOK_NAMES_FORMAT 覆盖此方法。"""
+        def _safe(s):
+            import re
+
+            return re.sub(r'[\\/:*?"<>|]', "_", str(s))
+
+        return "%s/%s (%d)" % (_safe(author), _safe(title), book_id)
+
+    def construct_file_name(self, book_id, title, author, extlen=10):
+        """默认书名文件名（title - author，utf8 口径）。"""
+        def _safe(s):
+            import re
+
+            return re.sub(r'[\\/:*?"<>|]', "_", str(s))
+
+        return "%s - %s" % (_safe(title), _safe(author))
+
+    @property
     def conn(self):
         return ConnBridge(self.channel)
 

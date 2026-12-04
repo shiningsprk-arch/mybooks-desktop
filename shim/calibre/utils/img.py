@@ -25,10 +25,12 @@ def image_to_data(img, compression_type="jpeg", quality=90):
     return buf.getvalue()
 
 
-def scale_image(data, width=60, height=80, compression_type="jpeg", as_png=False):
+def scale_image(data, width=60, height=80, compression_type="jpeg", as_png=False,
+                quality=90):
     img = image_from_data(data)
     img.thumbnail((width, height))
-    return image_to_data(img, compression_type="png" if as_png else compression_type)
+    return image_to_data(img, compression_type="png" if as_png else compression_type,
+                         quality=quality)
 
 
 def thumbnail(data, width=60, height=80, compression_type="jpeg", as_png=False):

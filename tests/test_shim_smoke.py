@@ -35,7 +35,7 @@ def db():
 
 def test_gdad_shape(db):
     books = db.get_data_as_dict()
-    assert len(books) >= 14
+    assert len(books) >= 6
     b = books[0]
     for key in ("id", "title", "authors", "tags", "rating", "timestamp",
                 "available_formats", "cover", "size"):
@@ -66,7 +66,8 @@ def test_search_passthrough(db):
 def test_sort_stable_desc(db):
     db.sort(field="timestamp", ascending=False)
     ids = [b["id"] for b in db.get_data_as_dict()]
-    assert ids[:2] == [14, 15]  # 真值锚点：同秒组稳定序
+    # 真值锚点（recorder76.json，6 本夹具）：同秒入库组内稳定回退行序
+    assert ids == [3, 4, 5, 1, 2, 6]
     db.sort(field="timestamp", ascending=True)
 
 

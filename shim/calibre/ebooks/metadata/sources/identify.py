@@ -20,7 +20,7 @@ def _fetch_bin():
 
 
 def identify(log=None, abort=None, result=None, title=None, authors=None,
-             identifiers={}, timeout=30):
+             identifiers={}, timeout=30, allowed_plugins=None, **kwargs):
     """返回 [Metadata]；经 fetch-ebook-metadata 桥取源（文本解析宽松）。"""
     from ..book.base import Metadata
 
