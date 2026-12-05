@@ -20,7 +20,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -157,3 +157,17 @@ jobs:
           name: MyBooks-Desktop-Setup-${{ env.INSTALLER_VERSION }}
           path: dist/installer/*.exe
           retention-days: 14
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = "$env:INSTALLER_VERSION"
+          gh release create $tag dist/installer/*.exe `
+            --title "MyBooks Desktop $version" `
+            --prerelease --generate-notes `
+            --repo "${{ github.repository }}"
+
