@@ -27,6 +27,10 @@
   .row { display: grid; grid-template-columns: 1fr 180px; gap: 16px; }
   .hint { color: #7f8ea1; font-size: 12px; margin-top: 6px; line-height: 1.55; }
   .hint.warn { color: #e0b15c; }
+  .pathline { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0f141a;
+              border: 1px solid #2a3644; font-size: 13px; color: #9fb0c4; }
+  .pathline code { color: #dbe6f3; font-family: Consolas, "Courier New", monospace;
+                   word-break: break-all; }
   .check { display: flex; align-items: center; gap: 10px; margin-top: 22px; font-size: 14px; color: #c8d4e2; }
   button {
     margin-top: 28px; width: 100%; padding: 13px 18px; border: 0; border-radius: 10px;
@@ -52,21 +56,10 @@
   <p class="sub">Windows 桌面版 · 无需 WSL / 无需单独安装 Calibre</p>
 
   <div id="setup-form">
-    <label for="data-dir">数据目录</label>
-    <input id="data-dir" type="text" spellcheck="false">
-    <div class="hint">配置、日志、封面缓存都在这里；卸载程序不会删除该目录。</div>
-
-    <label for="library">书库目录</label>
-    <input id="library" type="text" spellcheck="false">
-    <div class="hint warn" id="library-hint">calibre 在 Windows 上要求书库路径少于 75 个字符。</div>
-
-    <div class="row">
-      <div>
-        <label for="port">服务端口</label>
-        <input id="port" type="number" min="1" max="65535">
-      </div>
-    </div>
-    <div class="hint">本机访问端口，被占用时会自动改用空闲端口；默认 8080。</div>
+    <div class="hint">数据和书库会自动保存在安装目录下，卸载程序不会删除：</div>
+    <div class="pathline">数据目录：<code id="data-dir-label"></code></div>
+    <div class="pathline">书库目录：<code id="library-label"></code></div>
+    <div class="hint">服务端口默认 8080，被占用时会自动改用空闲端口。</div>
 
     <label class="check"><input id="autostart" type="checkbox"> 开机自动启动（最小化到托盘）</label>
 
@@ -88,14 +81,15 @@
   const $ = (id) => document.getElementById(id);
 
   let configured = false;
+  let bootstrap = null;
 
   async function init() {
     try {
       const info = await invoke("get_bootstrap");
+      bootstrap = info;
       configured = !!info.configured;
-      $("data-dir").value = info.dataDir || "";
-      $("library").value = info.library || "";
-      $("port").value = info.port || 8080;
+      $("data-dir-label").textContent = info.dataDir || "";
+      $("library-label").textContent = info.library || "";
       $("autostart").checked = !!info.autostart;
       if (configured) {
         showProgress();
@@ -134,16 +128,16 @@
   }
 
   $("start-btn").addEventListener("click", async () => {
-    const dataDir = $("data-dir").value.trim();
-    const library = $("library").value.trim();
-    const port = parseInt($("port").value, 10) || 8080;
+    const dataDir = (bootstrap && bootstrap.dataDir) || "";
+    const library = (bootstrap && bootstrap.library) || "";
+    const port = (bootstrap && bootstrap.port) || 8080;
     const autostart = $("autostart").checked;
     if (!dataDir || !library) {
-      alert("数据目录和书库目录不能为空");
+      alert("无法确定默认数据目录或书库目录，请重新启动程序。");
       return;
     }
     if (library.length >= 75) {
-      alert("书库路径过长：calibre 在 Windows 上要求少于 75 个字符，请换一个更短的目录。");
+      alert("书库路径过长：calibre 要求少于 75 个字符。请把程序安装到更短的路径。");
       return;
     }
     $("start-btn").disabled = true;

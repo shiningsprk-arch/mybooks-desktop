@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -154,6 +155,17 @@ class Layout:
             "STANDALONE": True,
             # 桌面端由 Tauri 壳负责更新，关闭上游的版本检查/自动升级提示
             "AUTO_CHECKING_NEW_VERSION": False,
+            # MyReader 没有随桌面端分发（Docker 由 nginx 反代 /readerx）。上游默认
+            # EPUB_VIEWER/PDF_READER=MyReader，会让 /read/<id> 302 到 /readerx/open
+            # 后 404；这里强制回退到 app/dist 自带阅读器（epubjs / pdf.js）。
+            "EPUB_VIEWER": "epubjs.html",
+            "PDF_READER": "pdfjs.html",
+            # Tornado Application 会按 static_path 自动注册一个 /static/ 前缀的
+            # StaticFileHandler（root=app/dist），把 /static/foo 映射成
+            # app/dist/foo 而不是 app/dist/static/foo → 内置 epubjs 阅读器的
+            # /static/epubreader/* 全 404。把前缀挪到不用的路径，让 /static/*
+            # 落到我们自己的 SpaStaticHandler（root=app/dist）。
+            "static_url_prefix": "/__mybooks_static__/",
             "settings_path": self.settings_dir + os.sep,
             "settings_dir": self.settings_dir,
             "html_path": self.html_dir,
@@ -195,15 +207,31 @@ def default_app_dir(frozen=None, executable=None) -> str:
     return exe_dir
 
 
-def default_data_dir(environ=None) -> str:
+def default_data_dir(environ=None, app_dir=None) -> str:
+    """默认数据目录。
+
+    安装版（传 app_dir）：`<安装目录>/data`，配置/日志/缓存都在安装目录下，
+    卸载时由安装器保留；开发运行（不传 app_dir）仍用 `%LOCALAPPDATA%\\MyBooks`，
+    避免把运行时数据写进源码树。
+    """
+    if app_dir:
+        return os.path.join(_abspath(app_dir), "data")
     environ = os.environ if environ is None else environ
     base = environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     return os.path.join(base, APP_NAME)
 
 
-def default_library_dir(environ=None) -> str:
-    # calibre Windows 端硬性要求书库路径 < 75 字符；%LOCALAPPDATA%\MyBooks\library
-    # 在长用户名/重定向环境下容易越线，默认放用户主目录（calibre 自己的默认布局）。
+def default_library_dir(environ=None, app_dir=None) -> str:
+    """默认书库目录。
+
+    安装版（传 app_dir）：`<安装目录>/library`；calibre 在 Windows 上硬性要求
+    书库路径 < 75 字符，安装目录过长时退回用户主目录（calibre 自己的默认布局）。
+    开发运行（不传 app_dir）：`%USERPROFILE%\\MyBooks Library`。
+    """
+    if app_dir:
+        candidate = os.path.join(_abspath(app_dir), "library")
+        if os.name != "nt" or len(candidate) < 75:
+            return candidate
     environ = os.environ if environ is None else environ
     base = environ.get("USERPROFILE") or os.path.expanduser("~")
     return os.path.join(base, "MyBooks Library")
@@ -216,7 +244,7 @@ def validate_library_path(library_dir: str) -> None:
     if len(library_dir) >= 75:
         raise BootstrapError(
             "书库路径过长（%d 字符）：calibre 在 Windows 要求 < 75 字符。\n"
-            "请在首启向导/设置里换一个更短的书库目录：%s"
+            "请把程序安装到更短的路径，或用 MYBOOKS_LIBRARY 指定更短的书库目录：%s"
             % (len(library_dir), library_dir))
 
 
@@ -229,7 +257,12 @@ def resolve_layout(environ=None, frozen=None, executable=None,
     meipass = bundle_dir or getattr(sys, "_MEIPASS", repo_dir)
 
     app_dir = _abspath(_env(environ, "MYBOOKS_APP_DIR") or default_app_dir(frozen, executable))
-    data_dir = _abspath(_env(environ, "MYBOOKS_DATA_DIR") or default_data_dir())
+    # 安装版的 data 落在安装目录下；开发运行沿用它原来的 %LOCALAPPDATA%\MyBooks
+    if frozen:
+        data_dir = _abspath(_env(environ, "MYBOOKS_DATA_DIR") or
+                            default_data_dir(environ, app_dir))
+    else:
+        data_dir = _abspath(_env(environ, "MYBOOKS_DATA_DIR") or default_data_dir(environ))
 
     if frozen:
         runtime_root = _abspath(meipass)
@@ -298,8 +331,9 @@ def resolve_layout(environ=None, frozen=None, executable=None,
         ]
         system_plugins = _first_existing_dir(cands) or cands[0]
 
-    library_dir = _abspath(_env(environ, "MYBOOKS_LIBRARY") or
-                           default_library_dir(environ))
+    library_default = (default_library_dir(environ, app_dir) if frozen
+                       else default_library_dir(environ))
+    library_dir = _abspath(_env(environ, "MYBOOKS_LIBRARY") or library_default)
     validate_library_path(library_dir)
     settings_dir = os.path.join(data_dir, "settings")
     log_dir = os.path.join(data_dir, "logs")
@@ -471,6 +505,62 @@ def calibre_tool(layout: Layout, name: str) -> str:
     return os.path.join(layout.calibre_dir, exe)
 
 
+def disable_tornado_autoreload() -> None:
+    """关闭 Tornado 的 autoreload（桌面端必须）。
+
+    上游 ``make_app`` 里 ``autoreload`` 被写成 ``VERSION == "v0.0.1"``；桌面端当前
+    版本正好是 v0.0.1，于是 Tornado 会监听所有已导入模块。保存设置会重写
+    settings/auto.py，触发 re-exec ``sys.executable + sys.argv``——frozen 后是
+    ``mybooks-backend.exe`` 加上一组上游 tornado 参数，argparse 直接报未识别参数，
+    进程退出、壳再做一次健康重启。这里把 autoreload.start 变成 no-op；少量确实
+    需要重启的设置仍由 SettingSaver.restart_async 走受控 IOLoop.stop（见下）。
+    """
+    try:
+        import tornado.autoreload as autoreload
+
+        if getattr(autoreload.start, "_mybooks_desktop_noop", False):
+            return
+
+        def _noop(*args, **kwargs):
+            return None
+
+        _noop._mybooks_desktop_noop = True
+        autoreload.start = _noop
+    except Exception:
+        pass
+
+
+# web 路由前缀（不是 Nuxt 页面）：SpaStaticHandler 不能把它们的
+# 未命中路径回退成 index.html；同理 Tauri 壳也不能用前端 router 处理。
+SPA_FALLBACK_EXCLUDE = (
+    "api", "get", "read", "reader", "readerx", "opds", "webdav",
+    # 静态资源前缀：缺失时应该 404，不能回退成 SPA HTML
+    "static", "avatar", "logo", "_nuxt", "fonts", "assets", "images",
+    "locales", "vendor",
+)
+
+
+# 静态文件后缀白名单：只拒绝这些，不能按“带点”一律拒绝——分类页
+# `/series/Vol.1`、`/tag/C++ Primer 5.1` 都是合法 SPA 路径，书系名常带点。
+SPA_STATIC_SUFFIXES = frozenset({
+    ".js", ".mjs", ".css", ".map", ".json", ".txt", ".xml", ".wasm",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pdf", ".epub", ".mobi", ".azw3", ".zip", ".7z", ".rar",
+})
+
+
+def spa_fallback_allowed(path: str) -> bool:
+    """等价 nginx 的 `try_files $uri /index.html`：页面路径 404 时回退。"""
+    clean = (path or "").strip("/")
+    if not clean:
+        return False
+    last = clean.rsplit("/", 1)[-1]
+    if os.path.splitext(last)[1].lower() in SPA_STATIC_SUFFIXES:
+        return False
+    return clean.split("/", 1)[0].lower() not in SPA_FALLBACK_EXCLUDE
+
+
 def patch_upstream_paths(layout: Layout) -> None:
     """把上游写死在 Docker 布局（/data/...）上的模块常量改到桌面数据目录。
 
@@ -530,6 +620,75 @@ def patch_upstream_paths(layout: Layout) -> None:
             image_generator.DEFAULT_FONT_PATH = font
     except Exception:
         pass
+
+    # 上游 Docker 用 nginx `try_files $uri /index.html` 做 history fallback；
+    # 桌面端直接挂 tornado StaticFileHandler，刷新/直达 /book/1 会 404，
+    # Tauri 壳的全页导航（target=_blank 兜底）也会踩。这里补同样的回退。
+    try:
+        from webserver.handlers import static_files as static_handler
+
+        handler_cls = static_handler.SpaStaticHandler
+        if not getattr(handler_cls, "_mybooks_spa_fallback", False):
+            _orig_static_get = handler_cls.get
+
+            async def _spa_get(self, path, include_body=True):
+                try:
+                    return await _orig_static_get(self, path, include_body)
+                except Exception as exc:
+                    if (getattr(exc, "status_code", None) != 404
+                            or not spa_fallback_allowed(path)):
+                        raise
+                    return await _orig_static_get(self, "index.html", include_body)
+
+            handler_cls.get = _spa_get
+            handler_cls._mybooks_spa_fallback = True
+    except Exception:
+        logging.warning("SPA history fallback 补丁安装失败", exc_info=True)
+
+    # 上游 SettingSaver.restart_async 在少数“必须重启”的设置（cookie_secret /
+    # MAX_UPLOAD_SIZE / BOOK_NAMES_FORMAT 等）变更后直接 os._exit(0)，依赖
+    # supervisor 拉起；桌面端没有 supervisor，而且 os._exit 不跑 atexit
+    # （calibre-server 可能成孤儿）。改成让 IOLoop 正常退出，由壳的健康检查
+    # 拉起新 backend，atexit 负责停 calibre-server / 删 backend.json。
+    try:
+        from webserver.base import setting_saver
+        from tornado.ioloop import IOLoop
+        import threading
+        import time
+
+        try:
+            main_loop = IOLoop.current()
+        except Exception:
+            main_loop = None
+            logging.warning("无法获取桌面端主 IOLoop，重启将不可用", exc_info=True)
+
+        if not getattr(setting_saver.SettingsSaver.restart_async,
+                       "_mybooks_desktop", False):
+            def _desktop_restart_async(self):
+                loop = main_loop
+                if loop is None:
+                    try:
+                        loop = IOLoop.current()
+                    except Exception:
+                        logging.error("桌面端重启失败：没有可用 IOLoop", exc_info=True)
+                        return
+
+                def _delayed():
+                    time.sleep(0.3)
+                    try:
+                        loop.add_callback(loop.stop)
+                    except Exception:
+                        logging.error("桌面端重启失败：IOLoop.stop 投递失败",
+                                      exc_info=True)
+
+                threading.Thread(target=_delayed,
+                                 name="mybooks-desktop-restart",
+                                 daemon=True).start()
+
+            _desktop_restart_async._mybooks_desktop = True
+            setting_saver.SettingsSaver.restart_async = _desktop_restart_async
+    except Exception:
+        logging.warning("桌面端重启补丁安装失败", exc_info=True)
 
     # 首页「新书/推荐」快照默认 TTL 300s，且刷新是后台异步的：新导入的书最多
     # 要等 5 分钟、再刷一次首页才出现（上游行为，Docker 同样）。桌面端在首页

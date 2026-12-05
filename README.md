@@ -224,10 +224,10 @@ series/rating/timestamp/title_sort/user_metadata、封面 guide reference），
   `comments_to_html` 空串/`<p class="description">`/转义、`as_utc(assume_utc=True)`、
   `fromtimestamp(ctime, as_utc=True)`、`parse_date(default=None)`、`get_lang`。
 
-**验收（2026-12-05，第二份 review 后）**：shim `tests/` **97 passed / 1 skipped**
-（含 bridge 13 项、djvu 4 项、platform_win 8 项含 HTTP 安全回归）；E2E 监控导入
-1 passed（19.5s）；mybooks `test_calibre_fast.py` 25 passed；`test_main.py` 仍为
-16 failed/49 passed/1 skipped 且失败集与基线相同。
+**验收（2026-12-05，第二份 review 后）**：shim `tests/` **107 passed / 1 skipped**
+（含 bridge 13 项、djvu 4 项、platform_win 8 项含 HTTP 安全回归、写端点占用重试 5 项）；
+E2E 监控导入 1 passed（19.5s）；mybooks `test_calibre_fast.py` 25 passed；`test_main.py`
+仍为 16 failed/49 passed/1 skipped 且失败集与基线相同。
 
 **server 侧 bridge 插件（Phase 3.5：让「只对 mybooks 主进程生效」的设置落到
 calibre-server 子进程）**：`shim/calibre/_shim/server_plugin.py` 在 spawn server
@@ -293,13 +293,17 @@ tools/stage_release.py   组装 Inno 输入目录
 
 上游 Docker 布局（`/data/...`）与 Windows 单用户安装的差异全部在启动器里消化：
 
-- **数据目录**：`%LOCALAPPDATA%\MyBooks`（书库默认 `%USERPROFILE%\MyBooks Library`，
-  因为 calibre 在 Windows 硬性要求书库路径 < 75 字符），卸载不删。
+- **数据目录**：安装目录下的 `data\`（默认 `%LOCALAPPDATA%\Programs\MyBooks\data`），
+  **书库**：安装目录下的 `library\`；calibre 在 Windows 硬性要求书库路径 < 75 字符，
+  安装路径过长时自动退回 `%USERPROFILE%\MyBooks Library`。卸载不删 data/library，
+  首启向导不再要求填写任何路径。
 - **设置注入**：每次启动原子重写 `<data>/settings/manual.py`（`settings_path`/
   `html_path`/`with_library`/`user_database`/`TOOL_ROOT`/`CACHE_DIR`/…）。
   mybooks 的安装页/设置页会整份重写 `auto.py`，路径键放 `manual.py` 才不会被抹掉；
   启动器还会在 import webserver 前把 `auto`/`manual` 按路径预装进 `sys.modules`，
   避免系统里恰好存在的 `/data/books/settings`（Windows 上 `C:\data\...`）串配置。
+  由于 MyReader 未随桌面端分发，`manual.py` 强制 `EPUB_VIEWER=epubjs.html` /
+  `PDF_READER=pdfjs.html`，否则 `/read/<id>` 会 302 到 `/readerx/open` 后 404。
 - **上游硬编码路径补丁**（`patch_upstream_paths`，import webserver 后、make_app 前）：
   `resource_service.RESOURCES_DIR`、`cover_background.COVER_BACKGROUND_DIR`、
   `TrashManager.UPLOAD_TRASH_PATH`、`admin.LOG_PATH`、`constants.PROFILE_LOG_PATH`、
@@ -317,6 +321,32 @@ tools/stage_release.py   组装 Inno 输入目录
   `BookDownload.initialize`，每次请求把 `self.root` 设为当前书库目录；**不再**
   全局 patch `StaticFileHandler`（旧实现可被 SPA catch-all 的 `/C%3A/...` 读取任意
   文件，已加真实 HTTP 回归测试）。
+- **SPA history fallback**：桌面端 `SpaStaticHandler` 补了 nginx 等价的
+  `try_files $uri /index.html`（`desktop_env.spa_fallback_allowed`），刷新/直达
+  `/book/1` 不再 404；`/api|/get|/read|/readerx|/opds|/webdav` 与静态资源前缀
+  不回退（`/series/Vol.1` 这类带点分类页仍正常回退）。
+- **设置保存不再触发整进程重启**：上游在 `VERSION == "v0.0.1"` 时把 Tornado
+  `autoreload` 打开，保存设置重写 `settings/auto.py` 会触发 `re-exec`；frozen 后
+  argv 带的是上游 tornado 参数，argparse 直接报未识别参数，壳再健康重启。
+  桌面端把 `tornado.autoreload.start` patch 成 no-op；只有少数 restart-required
+  设置走 `SettingSaver.restart_async`，并改为 `IOLoop.stop`（atexit 正常停
+  calibre-server），不再 `os._exit(0)`。
+- **内置阅读器静态资源**：Tornado `Application` 会按 `static_path` 自动注册
+  `/static/` 前缀的 StaticFileHandler，root 是 `app/dist`，导致
+  `/static/epubreader/*` 被映射到 `app/dist/epubreader/*` 而 404。桌面端把
+  `static_url_prefix` 挪到 `/__mybooks_static__/`，`/static/*` 由
+  `SpaStaticHandler`（root=app/dist）正确服务。
+- **calibre 写完 500 重试**：Windows 上 calibre 改 title/authors 前会检查书目录
+  文件占用；阅读器/扫描/杀软短暂持有 TXT 句柄时 calibre-server 回 500（响应体
+  为空，细节在 `.shim-logs/calibre-server.log`）。`Channel._write_post` 等一拍读
+  server 日志，确认 `WinError 32` 后指数退避重试（20s 总 deadline；`/cdb/cmd/add`
+  非幂等不重试）。
+- **EPUB 阅读 E2E**：真实 backend + 临时 `/static` 代理验证
+  `/read/1?format=epub` → epubjs iframe 正常渲染正文/目录/封面；无需 Node/MyReader。
+- **重装重置数据**：卸载会保留 `{app}\data` 与 `{app}\library`，升级/重装会沿用
+  旧库和 `auto.py`（包括管理员密码）；需要全新初始化时手动删除这两个目录再安装。
+- **阅读链接**：Tauri 注入脚本对 `/read/<id>` 这类后端路由不再走前端 router
+  （上游 generic `/:meta/:name?` 会接住并请求 `/api/read/1` → 404），改为整页导航。
 
 ### 构建与打包
 
@@ -347,7 +377,7 @@ ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-des
   一起退出，不留孤儿。窗口在 setup 里显式创建（`MYBOOKS_WEBVIEW_DATA_DIR` 可改
   WebView2 用户数据目录，便于受限环境/测试）。
 - **安装器**（`installer/mybooks-desktop.iss`）：`{localappdata}\Programs\MyBooks`，
-  最低权限安装；卸载先 taskkill 壳/backend/calibre-server；数据目录不动。
+  最低权限安装；卸载先 taskkill 壳/backend/calibre-server；`data\` / `library\` 保留。
 - **第三方**（`installer/fetch_vendor.ps1`）：calibre portable 7.6.0 自动化安装
   （该安装器没有 `/S`，`argv[1]` 即目标目录，且要求 `<target>\Calibre Portable`
   全路径 <59 字符，故用 `C:\mb-calibre-portable` 短路径再拷进 stage）、ffmpeg
@@ -397,5 +427,5 @@ backend + ffmpeg；manual run 的版本号是 `0.1.0-dev.<run_number>`，tag 构
 - WebView2 依赖：安装器按 Win10 19041+ 设计（系统自带 Edge WebView2）；更老系统
   需要额外 bootstrapper（Tauri 配置已留 `webviewInstallMode`，Inno 侧尚未接）。
 - 自动更新（Tauri updater）未接；Phase 5 与 Release 一起做。
-- 首启向导目前是文本框路径输入（无目录选择器，避免额外插件依赖）。
+- 首启向导只展示安装目录下的 `data\` / `library\` 位置和开机自启开关，不再要求输入路径。
 

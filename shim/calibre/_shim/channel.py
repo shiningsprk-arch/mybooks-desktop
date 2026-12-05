@@ -976,13 +976,16 @@ class Channel:
     def _write_headers(self):
         return {"Content-Type": "application/json", "Accept": "application/json"}
 
-    def _write_post(self, path, payload, timeout=120, _retry=True):
+    def _write_post(self, path, payload, timeout=120, _retry=True,
+                    _busy_retries=5, _busy_deadline=None):
         # 单写队列下沉到最底层端点：set_field/remove_formats/delete/bridge 命令
         # 全部串行（RLock，重试/嵌套调用可重入）。
         with self.write_lock:
-            return self._write_post_unlocked(path, payload, timeout, _retry)
+            return self._write_post_unlocked(path, payload, timeout, _retry,
+                                             _busy_retries, _busy_deadline)
 
-    def _write_post_unlocked(self, path, payload, timeout=120, _retry=True):
+    def _write_post_unlocked(self, path, payload, timeout=120, _retry=True,
+                             _busy_retries=5, _busy_deadline=None):
         self.ensure_server()
         sep = "&" if "?" in path else "?"
         url = (self.base_url + path + sep + "library_id="
@@ -995,6 +998,36 @@ class Channel:
                 body = r.read()
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", "replace")
+            # /cdb/cmd/add 不是幂等操作：若 server 实际已入库后抛 500，重试会
+            # 产生重复书目；只对 set-fields/delete 等可重入端点做占用重试。
+            if (e.code == 500 and _busy_retries > 0
+                    and not path.startswith("/cdb/cmd/add")):
+                # Windows 上 calibre 改 title/authors 等字段时会先检查书目录内
+                # 文件是否被占用（copy_files.windows_check_if_files_in_use）。
+                # 阅读器/目录扫描/杀毒软件短暂持有 TXT/EPUB 句柄都会让它抛
+                # WinError 32，calibre-server 直接回 500（响应体为空，细节只在
+                # server 日志里）。等一小拍让 server 把 traceback 写进日志，再
+                # 判断是否为占用；是则退避重试（写队列本来就串行）。
+                if _busy_deadline is None:
+                    _busy_deadline = time.monotonic() + 20
+                time.sleep(0.35)
+                try:
+                    tail = self._log_tail(self._server_log_path(), 4000)
+                except OSError:
+                    tail = ""
+                busy = ("WinError 32" in tail
+                        or "另一个程序正在使用此文件" in tail
+                        or "being used by another process" in tail)
+                remaining = _busy_deadline - time.monotonic()
+                if busy and remaining > 0:
+                    delay = min(0.4 * (2 ** (5 - _busy_retries)), remaining)
+                    sys.stderr.write(
+                        "[shim] calibre 写端点文件被占用，%0.1fs 后重试 %s\n"
+                        % (delay, path))
+                    time.sleep(delay)
+                    return self._write_post_unlocked(
+                        path, payload, min(timeout, 15), _retry,
+                        _busy_retries - 1, _busy_deadline)
             raise ChannelError(
                 "写端点 HTTP %s %s: %s" % (e.code, path, text[:600]))
         except urllib.error.URLError as e:

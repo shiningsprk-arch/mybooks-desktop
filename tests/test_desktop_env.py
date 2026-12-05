@@ -62,6 +62,64 @@ def test_resolve_layout_frozen(tmp_path):
     for key in ("html_path", "with_library", "user_database", "settings_path"):
         assert settings[key], key
     assert settings["user_database"].startswith("sqlite:///")
+    # 桌面端不捆绑 MyReader，必须强制回退到 app/dist 自带阅读器
+    assert settings["EPUB_VIEWER"] == "epubjs.html"
+    assert settings["PDF_READER"] == "pdfjs.html"
+    assert settings["static_url_prefix"] == "/__mybooks_static__/"
+
+
+def test_spa_fallback_allowed():
+    assert desktop_env.spa_fallback_allowed("book/1")
+    assert desktop_env.spa_fallback_allowed("/author/foo")
+    # 分类/书系名常带点，不能按“带点”当静态文件拒绝
+    assert desktop_env.spa_fallback_allowed("series/Vol.1")
+    assert desktop_env.spa_fallback_allowed("series/Vol. 1")
+    assert desktop_env.spa_fallback_allowed("tag/C++ Primer 5.1")
+    assert not desktop_env.spa_fallback_allowed("read/1")
+    assert not desktop_env.spa_fallback_allowed("readerx/open")
+    assert not desktop_env.spa_fallback_allowed("api/read/1")
+    assert not desktop_env.spa_fallback_allowed("get/extract/1")
+    assert not desktop_env.spa_fallback_allowed("static/epubreader/missing")
+    assert not desktop_env.spa_fallback_allowed("assets/app.js")
+    assert not desktop_env.spa_fallback_allowed("_nuxt/11e7c2c.js")
+    assert not desktop_env.spa_fallback_allowed("")
+    assert not desktop_env.spa_fallback_allowed("foo/bar.js")
+    assert not desktop_env.spa_fallback_allowed("foo/bar.woff2")
+
+
+def test_disable_tornado_autoreload(monkeypatch):
+    import tornado.autoreload
+
+    calls = []
+    monkeypatch.setattr(tornado.autoreload, "start", lambda *a, **k: calls.append(1))
+    desktop_env.disable_tornado_autoreload()
+    tornado.autoreload.start()
+    assert calls == []  # 已替换成 no-op，不再启动文件监听/重启
+
+
+def test_resolve_layout_defaults_to_install_dirs(tmp_path):
+    """安装版默认 data/library 都在安装目录下，不需要用户填路径。"""
+    app, bundle = _make_frozen_tree(tmp_path)
+    layout = desktop_env.resolve_layout(
+        environ={}, frozen=True,
+        executable=os.path.join(app, "backend", "mybooks-backend.exe"),
+        bundle_dir=bundle)
+    assert layout.data_dir == os.path.abspath(os.path.join(app, "data"))
+
+
+def test_default_dirs_follow_install_dir():
+    app = r"C:\mb-short-app"
+    assert desktop_env.default_data_dir({}, app_dir=app) == os.path.abspath(
+        os.path.join(app, "data"))
+    assert desktop_env.default_library_dir({}, app_dir=app) == os.path.abspath(
+        os.path.join(app, "library"))
+
+
+def test_default_library_falls_back_when_install_path_too_long():
+    # calibre 7.6 硬限制 < 75 字符；安装目录过长时退回用户主目录
+    app = "C:\\" + "x" * 80
+    lib = desktop_env.default_library_dir({"USERPROFILE": r"C:\Users\u"}, app_dir=app)
+    assert lib == os.path.abspath(os.path.join(r"C:\Users\u", "MyBooks Library"))
 
 
 def test_resolve_layout_missing_calibre(tmp_path):

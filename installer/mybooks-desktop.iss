@@ -10,7 +10,8 @@
 ; 编译（CI）：
 ;   ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs dist\stage> installer\mybooks-desktop.iss
 ;
-; 数据目录 = {localappdata}\MyBooks（首启向导里可改），卸载不删除。
+; 数据目录 = {app}\data，书库 = {app}\library（安装目录下，首启向导不再询问路径；
+; 卸载只保留这两个运行时目录，[Files] 装进去的文件仍按 Inno 日志清理）。
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
@@ -54,6 +55,12 @@ MinVersion=10.0.19041
 ; Inno 官方安装包不带简体中文，ChineseSimplified.isl 从 jrsoftware/issrc 取来随仓
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Dirs]
+; 数据与书库固定放安装目录下；uninsneveruninstall 只保护目录本身，
+; 运行时生成的内容本来就不在 Inno 卸载日志里，不会被卸载器删除。
+Name: "{app}\data"; Flags: uninsneveruninstall
+Name: "{app}\library"; Flags: uninsneveruninstall
 
 [Files]
 Source: "{#SourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion

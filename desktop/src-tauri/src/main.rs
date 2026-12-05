@@ -55,7 +55,18 @@ struct AppState {
     quitting: AtomicBool,
 }
 
+/// 安装根目录：壳 exe 所在目录（`<app>\MyBooks.exe`）。
+fn install_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
 fn default_data_dir() -> String {
+    // 安装版：数据放安装目录下的 data\，卸载时由安装器保留。
+    if let Some(dir) = install_dir() {
+        return dir.join("data").to_string_lossy().into_owned();
+    }
     match std::env::var("LOCALAPPDATA") {
         Ok(v) => format!("{}\\MyBooks", v),
         Err(_) => "C:\\MyBooks".to_string(),
@@ -63,6 +74,14 @@ fn default_data_dir() -> String {
 }
 
 fn default_library() -> String {
+    // 安装版：书库放安装目录下的 library\；calibre 要求路径 < 75 字符，
+    // 安装目录过长时退回用户主目录，避免首启直接失败。
+    if let Some(dir) = install_dir() {
+        let candidate = dir.join("library");
+        if candidate.to_string_lossy().chars().count() < 75 {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
     match std::env::var("USERPROFILE") {
         Ok(v) => format!("{}\\MyBooks Library", v),
         Err(_) => "C:\\MyBooks Library".to_string(),
@@ -516,13 +535,28 @@ const PAGE_INIT_SCRIPT: &str = r#"
   function sameOrigin(u) {
     try { return u.origin === window.location.origin; } catch (e) { return false; }
   }
+  // 这些路径由后端直接服务（阅读器 HTML、封面/提取、API、OPDS、WebDAV、
+  // Docker 里的 MyReader 反代），不是 Nuxt 页面。交给前端 router 会被
+  // generic `/:meta/:name?` 页面接住并去请求 `/api/read/1` → 404。
+  function backendPath(path) {
+    if (!path) return false;
+    if (path === "/read" || path.indexOf("/read/") === 0) return true;
+    if (path.indexOf("/readerx/") === 0) return true;
+    if (path.indexOf("/get/") === 0) return true;
+    if (path.indexOf("/api/") === 0) return true;
+    if (path.indexOf("/static/") === 0) return true;
+    if (path.indexOf("/__mybooks_static__/") === 0) return true;
+    if (path === "/opds" || path.indexOf("/opds/") === 0) return true;
+    if (path === "/webdav" || path.indexOf("/webdav/") === 0) return true;
+    return false;
+  }
   function go(href) {
     var u;
     try { u = new URL(href, window.location.href); } catch (e) { window.location.href = href; return; }
     if (!sameOrigin(u)) { window.location.href = href; return; }
     var target = u.pathname + u.search + u.hash;
     var nuxt = window.$nuxt;
-    if (nuxt && nuxt.$router) {
+    if (nuxt && nuxt.$router && !backendPath(u.pathname)) {
       nuxt.$router.push(target).catch(function () { window.location.href = href; });
     } else {
       window.location.href = href;

@@ -34,6 +34,7 @@ from desktop_env import (  # noqa: E402
     apply_env,
     calibre_tool,
     detect_installed,
+    disable_tornado_autoreload,
     ensure_library,
     pick_port,
     preload_settings_modules,
@@ -53,8 +54,10 @@ def _log(message: str) -> None:
 
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description="mybooks desktop backend")
-    parser.add_argument("--data-dir", default="", help="用户数据目录（默认 %%LOCALAPPDATA%%\\MyBooks）")
-    parser.add_argument("--library", default="", help="书库目录（默认 <data>/library）")
+    parser.add_argument("--data-dir", default="",
+                        help="用户数据目录（默认：安装目录\\data；开发运行为 %%LOCALAPPDATA%%\\MyBooks）")
+    parser.add_argument("--library", default="",
+                        help="书库目录（默认：安装目录\\library；过长时回退 %%USERPROFILE%%\\MyBooks Library）")
     parser.add_argument("--port", type=int, default=None, help="HTTP 端口（默认 8080，占用则自动选空闲端口）")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--calibre-dir", default="", help="calibre portable 目录（含 calibre-server.exe）")
@@ -311,6 +314,8 @@ def run(argv=None) -> int:
 
         from calibre._shim.platform_win import install as install_platform  # noqa: E402
         install_platform()
+        # 必须先于 webmain.main()：Application 构造时就会启动 autoreload
+        disable_tornado_autoreload()
         patch_upstream_paths(layout)
 
         if args.syncdb:
