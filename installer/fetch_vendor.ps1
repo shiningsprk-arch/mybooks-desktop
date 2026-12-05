@@ -35,22 +35,22 @@ function Get-File([string]$Url, [string]$OutFile) {
 }
 
 # ---------------- calibre portable ----------------
+# calibre 的 portable installer 是自研 Win32 程序：**argv[1] = 安装目标目录**
+# （没有 /S 开关；给了目标目录就是 automated 模式，不弹 UI）。而且它要求
+# "<目标>\Calibre Portable" 全路径 < 59 字符，所以目标目录必须短（不能用
+# 长长的 %TEMP% 路径）。
 $calibreExe = Join-Path $Work "calibre-portable-installer.exe"
 Get-File "https://download.calibre-ebook.com/$CalibreVersion/calibre-portable-installer-$CalibreVersion.exe" $calibreExe
-$extractDir = Join-Path $Work "calibre-extract"
+$extractDir = Join-Path $env:SystemDrive "mb-calibre-portable"
+if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
 New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-Write-Host "[vendor] extract calibre portable (silent)"
-$proc = Start-Process -FilePath $calibreExe -ArgumentList "/S" -WorkingDirectory $extractDir -Wait -PassThru
+Write-Host "[vendor] extract calibre portable (automated target: $extractDir)"
+$proc = Start-Process -FilePath $calibreExe -ArgumentList ('"{0}"' -f $extractDir) -WorkingDirectory $extractDir -Wait -PassThru
 Write-Host "[vendor] calibre installer exit=$($proc.ExitCode)"
 $server = Get-ChildItem -Path $extractDir -Recurse -Filter "calibre-server.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1
 if (-not $server) {
-    # 兜底：NSIS 自解压有时忽略 /S 的工作目录，再扫一遍临时目录
-    $server = Get-ChildItem -Path $Work -Recurse -Filter "calibre-server.exe" -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-}
-if (-not $server) {
-    throw "calibre portable 解包后找不到 calibre-server.exe（/S 静默安装可能失败）"
+    throw "calibre portable 解包后找不到 calibre-server.exe（目标目录：$extractDir）"
 }
 $calibreRoot = Split-Path -Parent $server.FullName
 Write-Host "[vendor] calibre root: $calibreRoot"
@@ -60,6 +60,7 @@ foreach ($name in @("COPYRIGHT", "LICENSE", "LICENSE.txt", "COPYING")) {
     $p = Join-Path $calibreRoot $name
     if (Test-Path $p) { Copy-Item $p (Join-Path $Stage "licenses\CALIBRE-$name") -Force }
 }
+Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
 
 # ---------------- ffmpeg ----------------
 $ffzip = Join-Path $Work "ffmpeg.zip"
