@@ -153,6 +153,123 @@ _START_LOCK = threading.RLock()
 # 本进程 spawn 且仍存活的 calibre-server pid：孤儿回收绝不能杀自己人。
 _LIVE_SERVER_PIDS = set()
 _LIVE_SERVER_LOCK = threading.Lock()
+
+_JOB_HANDLE = None
+_JOB_LOCK = threading.Lock()
+
+
+def _assign_to_kill_on_close_job(proc):
+    """Windows Job Object：backend 进程无论怎么退出（含 mybooks 的 os._exit），
+    calibre-server 子进程都会被系统回收，不再留全局互斥体孤儿。"""
+    if os.name != "nt":
+        return
+    global _JOB_HANDLE
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation",
+                 _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID,
+                                              wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE,
+                                                      wintypes.HANDLE]
+        with _JOB_LOCK:
+            if _JOB_HANDLE is None:
+                job = kernel32.CreateJobObjectW(None, None)
+                if not job:
+                    return
+                info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+                info.BasicLimitInformation.LimitFlags = 0x2000
+                if not kernel32.SetInformationJobObject(
+                        job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    kernel32.CloseHandle(job)
+                    return
+                _JOB_HANDLE = job
+            kernel32.AssignProcessToJobObject(_JOB_HANDLE,
+                                              int(proc._handle))
+    except Exception:
+        # Job 失败不影响主流程：还有 psutil 孤儿扫描兜底
+        return
+
+
+def _kill_servers_for_library(library, exclude_pids):
+    """杀掉命令行指向本书库的 calibre-server 进程（跨 backend 实例的孤儿）。"""
+    target = os.path.normcase(os.path.abspath(library))
+    killed = False
+    try:
+        import psutil
+    except Exception:
+        return False
+    me = os.getpid()
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            info = proc.info
+            pid = info.get("pid")
+            if not pid or pid == me or pid in exclude_pids:
+                continue
+            if not (info.get("name") or "").lower().startswith("calibre-server"):
+                continue
+            cmdline = info.get("cmdline") or []
+            hit = False
+            for arg in cmdline:
+                if not arg or arg.startswith("-"):
+                    continue
+                try:
+                    if os.path.normcase(os.path.abspath(arg)) == target:
+                        hit = True
+                        break
+                except (OSError, ValueError):
+                    continue
+            if not hit:
+                continue
+            sys.stderr.write("[shim] 回收遗留 calibre-server pid=%d\n" % pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except psutil.TimeoutExpired:
+                proc.kill()
+            killed = True
+        except psutil.Error:
+            continue
+    return killed
 _PLUGIN_INSTALLED = {}
 _BRIDGE_STEM = "mybooks_bridge"
 _BRIDGE_INSTALLED = {}
@@ -500,6 +617,7 @@ class Channel:
                 stdin=subprocess.DEVNULL, env=child_env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            _assign_to_kill_on_close_job(self._proc)
             self._write_server_pid(self._proc.pid)
             self.bridge_available = bool(bridge_path)
             ready = self._wait_ready(timeout)
@@ -636,7 +754,29 @@ class Channel:
             pass
 
     def _kill_stale_server(self):
-        """回收上个子进程遗留的 calibre-server（按 pid 文件 + 进程名双重校验）。"""
+        """回收遗留的 calibre-server 孤儿。
+
+        优先用 psutil 按「命令行包含本书库路径」识别（pid 文件可能因崩溃/旧版本
+        缺失，实测安装页 os._exit 重启后会留下无 pid 文件的孤儿，堵住全局单实例
+        互斥体，后续所有写操作报『另一个 calibre-server 正在运行』）。
+        """
+        exclude = set()
+        with _LIVE_SERVER_LOCK:
+            exclude |= _LIVE_SERVER_PIDS
+        if self._proc is not None:
+            exclude.add(self._proc.pid)
+        killed = _kill_servers_for_library(self.library, exclude)
+        if killed:
+            time.sleep(1.0)  # 等全局互斥体随进程退出释放
+            try:
+                os.remove(self._server_pid_path)
+            except OSError:
+                pass
+            return True
+        return self._kill_stale_server_by_pid()
+
+    def _kill_stale_server_by_pid(self):
+        """pid 文件兜底（psutil 不可用时/进程命令行不可见时）。"""
         pid = None
         try:
             with open(self._server_pid_path, "r", encoding="ascii") as f:

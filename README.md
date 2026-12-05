@@ -373,6 +373,19 @@ backend + ffmpeg；manual run 的版本号是 `0.1.0-dev.<run_number>`，tag 构
 目标目录，且路径 <59 字符）、Inno 缺 `SetupIconFile`、Inno 官方不带
 `ChineseSimplified.isl`（已随仓）。
 
+**安装后实测修复（2026-12-05，未发新版）**：
+- **遗留 calibre-server 孤儿**：安装页完成时 mybooks `os._exit(0)` 重启 backend，
+  atexit 不执行 → calibre-server 残留并占全局互斥体，之后所有写操作报
+  “另一个 calibre-server 正在运行”。修复：子进程挂 Windows Job Object
+  （`KILL_ON_JOB_CLOSE`，backend 怎么死都会被系统回收）+ 启动时用 psutil 按
+  「命令行包含本书库路径」回收无 pid 文件的孤儿（pid 文件仅兜底）。
+- **`target="_blank"` 链接无反应**：Tauri/WebView2 默认 Deny 新窗口。页面注入脚本
+  把同源 `_blank` 交给 Nuxt router 客户端跳转（`/book/1` 这类动态路由整页加载会
+  404），外链交系统默认浏览器；Rust `on_new_window` 兜底。
+- **新导入的书首页不显示（最长 5 分钟）**：上游推荐特征快照 TTL=300s 且异步重建。
+  desktop 在首页请求时检测 `metadata.db` 变化并同步重建推荐索引，导入后第一次
+  首页请求即可看到新书（含封面/缩略图）。
+
 ### Phase 4 已知遗留
 
 - 本机没有 MSVC Build Tools / Inno Setup：Tauri 壳已用 MinGW GNU target

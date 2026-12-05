@@ -372,6 +372,21 @@ fn open_in_browser(app: &AppHandle) {
     }
 }
 
+fn open_external_url(url: &str) {
+    // 只放行浏览器/邮件协议；WebView 里的 target=_blank 外链交给系统默认程序
+    if !(url.starts_with("http://") || url.starts_with("https://")
+        || url.starts_with("mailto:"))
+    {
+        return;
+    }
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 fn quit_app(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.quitting.store(true, Ordering::SeqCst);
@@ -486,6 +501,56 @@ fn quit_app_command(app: AppHandle) {
     quit_app(&app);
 }
 
+/// 注入到 mybooks 页面：target="_blank" 链接在 WebView 里的正确处理。
+///
+/// mybooks 前端大量 target="_blank"（管理端书籍卡片、阅读器入口、OPDS/WebDAV
+/// 说明等）。WebView2 默认拒绝新窗口 + Nuxt SPA 的动态路由（如 /book/1）直接
+/// 整页加载会 404，所以：
+/// - 同源 target=_blank → 交给 Nuxt router 做客户端跳转（动态页可用）；
+///   没有 router 时退化为整页跳转；
+/// - 外链不拦截 → WebView2 触发 new-window，由 Rust 侧用系统浏览器打开。
+const PAGE_INIT_SCRIPT: &str = r#"
+(function () {
+  if (window.__mybooksDesktopInit) return;
+  window.__mybooksDesktopInit = true;
+  function sameOrigin(u) {
+    try { return u.origin === window.location.origin; } catch (e) { return false; }
+  }
+  function go(href) {
+    var u;
+    try { u = new URL(href, window.location.href); } catch (e) { window.location.href = href; return; }
+    if (!sameOrigin(u)) { window.location.href = href; return; }
+    var target = u.pathname + u.search + u.hash;
+    var nuxt = window.$nuxt;
+    if (nuxt && nuxt.$router) {
+      nuxt.$router.push(target).catch(function () { window.location.href = href; });
+    } else {
+      window.location.href = href;
+    }
+  }
+  document.addEventListener('click', function (e) {
+    var node = e.target;
+    while (node && node.nodeType === 1 && node.tagName !== 'A') node = node.parentNode;
+    if (!node || node.tagName !== 'A') return;
+    var href = node.getAttribute('href');
+    if (!href || href.charAt(0) === '#') return;
+    if (node.getAttribute('target') !== '_blank') return;
+    e.preventDefault();
+    e.stopPropagation();
+    go(href);
+  }, true);
+  var _open = window.open;
+  window.open = function (url) {
+    if (!url) return null;
+    var u;
+    try { u = new URL(String(url), window.location.href); } catch (e) { return _open.apply(window, arguments); }
+    if (sameOrigin(u)) { go(String(url)); return null; }
+    return _open.apply(window, arguments);
+  };
+})();
+"#;
+
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -506,6 +571,7 @@ fn main() {
         .setup(|app| {
             let handle = app.handle().clone();
             eprintln!("[setup] creating main window");
+            let nav_app = handle.clone();
             let mut builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -516,7 +582,8 @@ fn main() {
             .min_inner_size(960.0, 640.0)
             .visible(false)
             .center()
-            .resizable(true);
+            .resizable(true)
+            .initialization_script(PAGE_INIT_SCRIPT);
             // WebView2 默认把用户数据放 app_local_data_dir；受限环境（如
             // %LOCALAPPDATA% 不可写）可用该环境变量改到可写目录。
             if let Ok(dir) = std::env::var("MYBOOKS_WEBVIEW_DATA_DIR") {
@@ -524,7 +591,27 @@ fn main() {
                     builder = builder.data_directory(PathBuf::from(dir));
                 }
             }
-            let window = builder.build()?;
+            let window = builder
+                .on_new_window(move |url, _features| {
+                    // mybooks 前端大量 target="_blank"（书籍详情/阅读器/OPDS 说明等）。
+                    // WebView2/Tauri 默认 Deny 新窗口 → 点击毫无反应。这里：
+                    //  - 本机后端 URL → 在同一个主窗口导航（保持单窗口模型）
+                    //  - 外链（GitHub/应用商店/微信文章等）→ 系统默认浏览器
+                    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+                    let internal = host == "127.0.0.1" || host == "localhost"
+                        || url.scheme() == "tauri";
+                    if internal {
+                        if let Some(win) = nav_app.get_webview_window("main") {
+                            let _ = win.navigate(url.clone());
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    } else {
+                        open_external_url(url.as_str());
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .build()?;
             eprintln!("[setup] loading config");
             let loaded = match load_config(&handle) {
                 Ok(value) => value,

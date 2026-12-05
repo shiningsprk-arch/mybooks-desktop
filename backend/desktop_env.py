@@ -531,6 +531,33 @@ def patch_upstream_paths(layout: Layout) -> None:
     except Exception:
         pass
 
+    # 首页「新书/推荐」快照默认 TTL 300s，且刷新是后台异步的：新导入的书最多
+    # 要等 5 分钟、再刷一次首页才出现（上游行为，Docker 同样）。桌面端在首页
+    # 请求时检测 metadata.db 变化，同步重建一次推荐特征索引，保证导入后第一次
+    # 打开首页就能看到新书。
+    try:
+        from webserver.handlers import book as book_handler
+
+        _orig_home_get = book_handler.IndexHome.get
+        _seen = {"lm": None}
+
+        async def _home_get(self, *args, **kwargs):
+            try:
+                lm = self.calibre_db_cache.last_modified()
+                if _seen["lm"] is not None and lm != _seen["lm"]:
+                    service = self.settings.get("recommend")
+                    if service is not None:
+                        service.invalidate_features()
+                        service.index.refresh(force=True)
+                _seen["lm"] = lm
+            except Exception:
+                pass
+            return await _orig_home_get(self, *args, **kwargs)
+
+        book_handler.IndexHome.get = _home_get
+    except Exception:
+        pass
+
 
 def _library_ready(library_dir: str) -> bool:
     db = os.path.join(library_dir, "metadata.db")
