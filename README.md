@@ -1,5 +1,7 @@
 # mybooks-desktop
 
+[![build-windows](https://github.com/shiningsprk-arch/mybooks-desktop/actions/workflows/build-windows.yml/badge.svg)](https://github.com/shiningsprk-arch/mybooks-desktop/actions/workflows/build-windows.yml)
+
 mybooks 的 Windows 原生桌面端（免 WSL、免单独安装 Calibre、跟随上游发版）。
 
 立项计划见工作区 `docs/windows-desktop-port-plan-20261005.md`。
