@@ -5,6 +5,8 @@
 保持 mybooks meta.py 该分支在两侧同样 AttributeError（对拍一致性）。
 写方法（set_field/remove_formats/rename_items）Phase 2 接 calibredb 远程通道。
 """
+import os
+
 from .._shim.categories import get_categories
 from .._shim.channel import get_channel
 from .backend import DB
@@ -33,24 +35,32 @@ class Cache:
         self._fm = None
         self._rows = None
         self._rows_mtime = -1.0
+        self._rows_seq = -1
 
     @property
     def field_metadata(self):
         if self._fm is None:
             from .._shim.fieldmeta import FieldMetadata
 
-            self._fm = FieldMetadata(self._ch.custom_field_meta())
+            self._fm = FieldMetadata(self._ch.effective_field_meta())
         return self._fm
 
     def _ensure_rows(self):
         mtime = self._ch.db_mtime()
-        if self._rows is None or mtime != self._rows_mtime:
+        seq = self._ch.write_seq
+        if (self._rows is None or mtime != self._rows_mtime
+                or seq != self._rows_seq):
             self._rows = self._ch.build_rows()
             self._rows_mtime = mtime
+            self._rows_seq = seq
         return self._rows
 
     def _value_for(self, row, name):
-        """按 FIELD_MAP/rec_index 取行内值；datetime 字段转 aware datetime。"""
+        """按 FIELD_MAP/rec_index 取行内值；datetime 转 aware datetime。
+
+        真值类型：tags/authors/languages/formats → tuple、identifiers → dict；
+        authors 内部分隔符还原为逗号（行内存 "|"）。
+        """
         meta = self.field_metadata.get(name)
         if meta is None:
             raise KeyError(name)
@@ -58,23 +68,37 @@ class Cache:
         if rec is None:
             return None
         value = row[rec] if rec < len(row) else None
-        if meta.get("datatype") == "datetime" and value is not None:
-            from ..utils.date import parse_date
+        if value is not None:
+            if meta.get("datatype") == "datetime":
+                from ..utils.date import parse_date
 
-            return parse_date(value)
+                return parse_date(value)
+            if name == "identifiers":
+                out = {}
+                for part in str(value).split(","):
+                    if ":" in part:
+                        k, v = part.split(":", 1)
+                        out[k] = v
+                return out
+            if name == "authors":
+                return tuple(x.replace("|", ",")
+                             for x in str(value).split(",") if x)
+            if name in ("tags", "languages", "formats"):
+                return tuple(x for x in str(value).split(",") if x)
         return value
 
     def field_for(self, name, book_id, default_value=None):
+        if name not in self.field_metadata:
+            raise KeyError(name)
         fmap = self._ch.field_map()
         for row in self._ensure_rows():
             if row[fmap["id"]] == int(book_id):
-                try:
-                    return self._value_for(row, name)
-                except KeyError:
-                    return default_value
+                return self._value_for(row, name)
         return default_value
 
     def all_field_for(self, name, book_ids=None, default_value=None):
+        if name not in self.field_metadata:
+            raise KeyError(name)
         fmap = self._ch.field_map()
         want = set(int(i) for i in book_ids) if book_ids is not None else None
         out = {}
@@ -82,10 +106,7 @@ class Cache:
             bid = row[fmap["id"]]
             if want is not None and bid not in want:
                 continue
-            try:
-                out[bid] = self._value_for(row, name)
-            except KeyError:
-                out[bid] = default_value
+            out[bid] = self._value_for(row, name)
         return out
 
     def get_id_map(self, field):
@@ -96,13 +117,19 @@ class Cache:
         return list(self.field_metadata.keys())
 
     def last_modified(self):
-        from ..utils.date import parse_date
+        """真值：metadata.db mtime 的 UTC aware datetime（calibre utcfromtimestamp）。"""
+        import datetime
 
-        rows = self._ch.sql("SELECT MAX(last_modified) FROM books")
-        return parse_date(rows[0][0]) if rows and rows[0][0] else None
+        try:
+            return datetime.datetime.fromtimestamp(
+                os.stat(self.backend.dbpath).st_mtime,
+                tz=datetime.timezone.utc)
+        except OSError:
+            return datetime.datetime.now(datetime.timezone.utc)
 
     def format_abspath(self, book_id, fmt, index_is_id=False, **kwargs):
-        return self.legacy().format_abspath(book_id, fmt, index_is_id=index_is_id)
+        return self.legacy().format_abspath(book_id, str(fmt).upper(),
+                                           index_is_id=index_is_id)
 
     def get_metadata(self, book_id, index_is_id=True, get_cover=False, **kwargs):
         db = self.legacy()
@@ -128,7 +155,7 @@ class Cache:
         return {bid for (bid,) in self._ch.sql("SELECT id FROM books")}
 
     def get_item_id(self, category, name):
-        """items 表查 id。rating 的怪 TypeError 与真 calibre 7.6 一致。"""
+        """真值：ICU 小写等值匹配（SQLite NOCASE 只覆盖 ASCII）。"""
         if category == "rating":
             # 真值：get_item_id("rating", "4") → TypeError: 8 is not a unicode string
             raise TypeError("%d is not a unicode string" % (int(name) * 2))
@@ -138,9 +165,24 @@ class Cache:
         col = "lang_code" if category == "languages" else "name"
         if category.startswith("#"):
             col = "value"
-        rows = self._ch.sql(
-            "SELECT id FROM %s WHERE %s=?" % (table, col), (str(name),))
-        return rows[0][0] if rows else None
+        from ..utils.icu import lower
+
+        target = lower(str(name))
+        try:
+            rows = self._ch.sql("SELECT id, %s FROM %s" % (col, table))
+        except Exception:
+            return None
+        if category == "languages":
+            from .._shim.categories import lang_display
+
+            for item_id, item_val in rows:
+                if item_val is not None and lower(lang_display(item_val)) == target:
+                    return item_id
+            return None
+        for item_id, item_val in rows:
+            if item_val is not None and lower(str(item_val)) == target:
+                return item_id
+        return None
 
     def get_categories(self, *args, **kwargs):
         return get_categories(self._ch, self.field_metadata)
@@ -151,10 +193,72 @@ class Cache:
         rows = self._ch.sql("SELECT 1 FROM books WHERE id=?", (int(book_id),))
         return bool(rows)
 
-    def formats(self, book_id, *args, **kwargs):
+    def formats(self, book_id, verify_formats=True):
+        """真值：tuple；verify_formats=True 时过滤磁盘缺失的格式。"""
         rows = self._ch.sql(
             "SELECT format FROM data WHERE book=? ORDER BY id", (int(book_id),))
-        return [r[0] for r in rows]
+        fmts = sorted(r[0] for r in rows)
+        if verify_formats and fmts:
+            path_row = self._ch.sql(
+                "SELECT path FROM books WHERE id=?", (int(book_id),))
+            if path_row:
+                base = os.path.join(self._ch.library, path_row[0][0])
+                names = dict(self._ch.sql(
+                    "SELECT format, name FROM data WHERE book=?",
+                    (int(book_id),)))
+                fmts = [f for f in fmts
+                        if os.path.exists(os.path.join(
+                            base, "%s.%s" % (names.get(f, ""), f.lower())))]
+        return tuple(fmts)
+
+    def has_format(self, book_id, fmt):
+        """真值：格式记录存在且文件可访问（Cache.has_format → format_fname）。"""
+        fmt = (fmt or "").upper()
+        return fmt in self.formats(book_id, verify_formats=True)
+
+    def set_metadata(self, book_id, mi, ignore_errors=False,
+                     force_changes=False, set_title=True, set_authors=True,
+                     **kwargs):
+        """Cache 同名方法委托 legacy 写路径（字段规则一致）。"""
+        return self.legacy().set_metadata(
+            book_id, mi, ignore_errors=ignore_errors,
+            force_changes=force_changes, set_title=set_title,
+            set_authors=set_authors)
+
+    def set_cover(self, book_id_data_map):
+        """真值：map 值 None 删封面，bytes 写封面；返回受影响 id 集合。"""
+        import base64
+
+        changed = set()
+        with self._ch.write_lock:
+            for raw_bid, data in book_id_data_map.items():
+                bid = int(raw_bid)
+                if data is None:
+                    cover = None
+                else:
+                    cover = ("data:application/octet-stream;base64,"
+                             + base64.b64encode(data).decode("ascii"))
+                self._ch.set_book_fields(bid, {"cover": cover})
+                changed.add(bid)
+        return changed
+
+    # ---- 回收站（读/清除为文件级真值语义；恢复留 Phase 3） ----
+
+    def list_trash_entries(self):
+        return _list_trash(self._ch.library)
+
+    def delete_trash_entry(self, book_id, category):
+        import shutil
+
+        path = os.path.join(self._ch.library, ".caltrash", str(category),
+                            str(int(book_id)))
+        if os.path.exists(path):
+            shutil.rmtree(path)
+
+    def move_book_from_trash(self, book_id):
+        raise NotImplementedError(
+            "shim 暂不支持回收站恢复（calibre backend restore_book 通道，"
+            "Phase 3 处理；彻底删除/列表可用）")
 
     # ---- 启动期行为（mybooks main.py add_meta_in_calibre 走 new_api） ----
 
@@ -166,16 +270,269 @@ class Cache:
         self._fm = None
         self._ch.invalidate_rows()
 
-    # ---- 写路径（Phase 2） ----
+    # ---- 写路径（Phase 2：经 calibre-server /cdb/*，服务器 Cache 执行） ----
 
-    def set_field(self, *a, **kw):
-        raise NotImplementedError("shim 写路径 Phase 2")
+    def set_field(self, name, book_id_to_val_map, allow_case_change=True,
+                  do_path_update=True):
+        """写单字段（calibre Cache.set_field 语义）。
 
-    def remove_formats(self, *a, **kw):
-        raise NotImplementedError("shim 写路径 Phase 2")
+        - series 字符串 "Series [1.5]" 同步拆写 index 字段（真值行为）；
+        - title/authors 的目录改名由服务器完成（do_path_update 恒生效）；
+        - allow_case_change 端点不可传，服务器按 True 处理（记为已知差异）。
+        返回受影响 book_id 集合。
+        """
+        meta = self.field_metadata.get(name)
+        if meta is None:
+            raise KeyError(name)
+        name = str(name)
+        is_series = meta.get("datatype") == "series"
+        index_name = (name + "_index") if not name.endswith("_index") else None
+        changed = set()
+        with self._ch.write_lock:
+            for raw_bid, val in book_id_to_val_map.items():
+                bid = int(raw_bid)
+                changes = {}
+                if is_series and isinstance(val, str):
+                    sname, sidx = _series_values(val)
+                    changes[name] = sname
+                    if sidx is not None and index_name:
+                        changes[index_name] = sidx
+                else:
+                    changes[name] = val
+                self._ch.set_book_fields(bid, changes)
+                changed.add(bid)
+        return changed
 
-    def rename_items(self, *a, **kw):
-        raise NotImplementedError("shim 写路径 Phase 2")
+    def remove_formats(self, formats_map, db_only=False):
+        """删格式（真值：db_only=False 时连同磁盘文件走服务器 remove_formats）。"""
+        if db_only:
+            raise NotImplementedError("shim remove_formats 暂不支持 db_only=True")
+        removed = {}
+        with self._ch.write_lock:
+            for bid, fmts in formats_map.items():
+                bid = int(bid)
+                fmts = [str(f).upper() for f in fmts]
+                self._ch.remove_formats(bid, fmts)
+                removed[bid] = set(fmts)
+        return removed
+
+    def rename_items(self, field, item_id_to_new_name_map, change_index=True,
+                     restrict_to_book_ids=None):
+        """分类项改名（真值行为：逐书重写值；#自定义列/标签/系列通用）。
+
+        真 calibre 在 DB 层改 item 行；shim 用 set_field 等价重写受影响书的
+        字段值（值空间一致，item 行按 calibre 的 clean 机制回收）。
+        返回 (affected_book_ids, {old_id: new_item_id 或 None})。
+        """
+        meta = self.field_metadata.get(field)
+        if meta is None:
+            raise KeyError(field)
+        field = str(field)
+        ism = meta.get("is_multiple")
+        sep = ism.get("ui_to_list") if isinstance(ism, dict) else None
+        restrict = (None if restrict_to_book_ids is None
+                    else {int(i) for i in restrict_to_book_ids})
+        with self._ch.write_lock:
+            view = _FieldsView(self._ch).get(field)
+            if view is None:
+                raise ValueError("Cannot rename items for field: %s" % field)
+            table = view.table
+            old_names = dict(table.id_map)
+            new_values = {}
+            affected = set()
+            for raw_old, new_name in item_id_to_new_name_map.items():
+                old_id = int(raw_old)
+                old_name = old_names.get(old_id)
+                if old_name is None:
+                    continue
+                new_name = str(new_name)
+                new_names = ([x.strip() for x in new_name.split(sep)]
+                             if sep and new_name else [new_name])
+                for bid in table.col_book_map.get(old_id, ()):
+                    bid = int(bid)
+                    if restrict is not None and bid not in restrict:
+                        continue
+                    affected.add(bid)
+                    cur = new_values.get(bid, _UNSET)
+                    if cur is _UNSET:
+                        cur = self._real_field_value(bid, field)
+                    new_values[bid] = _replace_item(cur, old_name, new_names)
+            if new_values:
+                self.set_field(field, new_values)
+        # old_id → new item id（best effort，mybooks 不使用返回值）
+        id_map = {}
+        for raw_old, new_name in item_id_to_new_name_map.items():
+            id_map[int(raw_old)] = self._lookup_item_id(field, str(new_name))
+        return affected, id_map
+
+    def _real_field_value(self, book_id, field):
+        """rename_items 用的当前值（many-many 返回 list，单值返回标量）。"""
+        meta = self.field_metadata.get(field)
+        fmap = self._ch.field_map()
+        rec = meta.get("rec_index")
+        row = None
+        for r in self._ensure_rows():
+            if r[fmap["id"]] == book_id:
+                row = r
+                break
+        if row is None:
+            return None
+        val = row[rec] if rec is not None and rec < len(row) else None
+        if val is None:
+            return None
+        ism = meta.get("is_multiple")
+        if isinstance(ism, dict) and ism.get("ui_to_list") and isinstance(val, str):
+            return [x for x in val.split(ism["ui_to_list"]) if x]
+        return val
+
+    def _lookup_item_id(self, field, name):
+        table, _link = _category_tables(field, self.field_metadata)
+        if table is None:
+            return None
+        col = "lang_code" if field == "languages" else "name"
+        if field.startswith("#"):
+            col = "value"
+        try:
+            rows = self._ch.sql(
+                "SELECT id FROM %s WHERE %s=?" % (table, col), (name,))
+        except Exception:
+            return None
+        return rows[0][0] if rows else None
+
+
+_UNSET = object()
+
+
+class TrashEntry:
+    """calibre TrashEntry 等价物（mybooks 只用 book_id/title/author/mtime）。"""
+
+    __slots__ = ("book_id", "title", "author", "cover_path", "mtime",
+                 "formats")
+
+    def __init__(self, book_id, title, author, cover_path, mtime,
+                 formats=None):
+        self.book_id = book_id
+        self.title = title
+        self.author = author
+        self.cover_path = cover_path
+        self.mtime = mtime
+        self.formats = formats
+
+
+def _trash_opf_meta(opf_path):
+    """从 metadata.opf 抽 title/first author（回收站列表用）。"""
+    import xml.etree.ElementTree as ET
+
+    title, author = "Unknown", "Unknown"
+    try:
+        root = ET.parse(opf_path).getroot()
+    except Exception:
+        return title, author
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "title" and el.text and title == "Unknown":
+            title = el.text.strip() or title
+        elif tag == "creator" and el.text and author == "Unknown":
+            author = el.text.strip() or author
+    return title, author
+
+
+def _list_trash(library):
+    """扫描 .caltrash/b 与 .caltrash/f（真值目录布局）。"""
+    import json
+
+    books, formats = [], []
+    base_b = os.path.join(library, ".caltrash", "b")
+    if os.path.isdir(base_b):
+        for name in os.listdir(base_b):
+            bdir = os.path.join(base_b, name)
+            if not os.path.isdir(bdir):
+                continue
+            try:
+                book_id = int(name)
+                mtime = os.stat(bdir).st_mtime
+            except (ValueError, OSError):
+                continue
+            title, author = _trash_opf_meta(
+                os.path.join(bdir, "metadata.opf"))
+            books.append(TrashEntry(book_id, title, author,
+                                    os.path.join(bdir, "cover.jpg"), mtime))
+    base_f = os.path.join(library, ".caltrash", "f")
+    if os.path.isdir(base_f):
+        for name in os.listdir(base_f):
+            fdir = os.path.join(base_f, name)
+            if not os.path.isdir(fdir):
+                continue
+            try:
+                book_id = int(name)
+                mtime = os.stat(fdir).st_mtime
+            except (ValueError, OSError):
+                continue
+            meta = {}
+            fmts = set()
+            try:
+                entries = os.listdir(fdir)
+            except OSError:
+                continue
+            for fname in entries:
+                fpath = os.path.join(fdir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                if fname == "metadata.json":
+                    try:
+                        with open(fpath, "rb") as f:
+                            meta = json.loads(f.read().decode("utf-8"))
+                    except Exception:
+                        meta = {}
+                else:
+                    fmts.add(fname.upper())
+            if fmts:
+                authors = meta.get("authors") or ["Unknown"]
+                formats.append(TrashEntry(
+                    book_id, meta.get("title") or "Unknown",
+                    authors[0] if authors else "Unknown", "", mtime,
+                    tuple(fmts)))
+    return books, formats
+
+
+def _series_values(val):
+    """calibre _get_series_values 口径：'Series [1.5]' → ('Series', 1.5)。"""
+    import re
+
+    pat = re.compile(r"(.*)\s+\[([.0-9]+)\]$")
+    if not val:
+        return val, None
+    m = pat.match(str(val).strip())
+    if m is not None:
+        try:
+            return m.group(1), float(m.group(2))
+        except ValueError:
+            return val, None
+    return val, None
+
+
+def _replace_item(cur, old_name, new_names):
+    """把当前值中的 old_name 替换为 new_names（多值保序去重，单值直替）。"""
+    if isinstance(cur, (list, tuple)):
+        vals = list(cur)
+        for i, v in enumerate(vals):
+            if str(v) == str(old_name):
+                vals[i:i + 1] = list(new_names)
+                break
+        else:
+            for i, v in enumerate(vals):
+                if str(v).lower() == str(old_name).lower():
+                    vals[i:i + 1] = list(new_names)
+                    break
+        seen, out = set(), []
+        for v in vals:
+            lv = str(v).lower()
+            if lv in seen:
+                continue
+            seen.add(lv)
+            out.append(v)
+        return out
+    return new_names[0]
 
 
 def _category_tables(category, fm):
@@ -206,6 +563,8 @@ class _FieldsView:
         if not str(key).startswith("#") or key not in self._ch.custom_field_meta():
             return None
         meta = self._ch.custom_field_meta()[key]
+        if meta.get("colnum") is None:  # #label_index：无独立表/链接
+            return None
         colnum = int(meta["colnum"])
         direct, exists = self._ch.custom_col_tables(colnum)
         if not exists:

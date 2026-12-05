@@ -12,6 +12,8 @@
 - /ajax/search 返回 dict{book_ids}，非法表达式 200+空
 """
 import atexit
+import base64
+import datetime
 import json
 import os
 import pathlib
@@ -22,6 +24,18 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote as _urlquote
+
+# calibre 序列化协议常量（calibre/utils/serialize.py 的 JSON 编码，7.6/9.x 一致）
+_SER_CANARY = "jPoAv3zOyHvQ5JFNYg4hJ9"
+
+
+def _json_enc(obj):
+    """json.dumps 的 calibre 扩展类型默认编码器。"""
+    if isinstance(obj, datetime.datetime):
+        return {_SER_CANARY: 0, "v": obj.isoformat()}
+    if isinstance(obj, (set, frozenset)):
+        return {_SER_CANARY: 1, "v": list(obj)}
+    raise TypeError("shim 写通道无法序列化 %r" % type(obj))
 
 # calibre 7.6 行布局（WSL 探针实测 FIELD_MAP）；自定义列 rec_index 从 db prefs 读
 STANDARD_FIELD_MAP = {
@@ -51,18 +65,45 @@ def find_calibre_bin(explicit=None):
     return "calibre-server"
 
 
+_writable_cache = {}
+
+
+def _usable_dir(path):
+    """可写目录探测（缓存结果）。calibre 在不可写配置目录会无限重试 commit。"""
+    if not path:
+        return None
+    key = os.path.abspath(path)
+    ok = _writable_cache.get(key)
+    if ok is None:
+        try:
+            os.makedirs(path, exist_ok=True)
+            probe = os.path.join(path, ".shim_write_probe")
+            with open(probe, "wb") as f:
+                f.write(b"x")
+            os.remove(probe)
+            ok = True
+        except OSError:
+            ok = False
+        _writable_cache[key] = ok
+    return path if ok else None
+
+
 def _calibre_child_env():
     """calibre 子进程环境：剥掉 PYTHONPATH/PYTHONHOME，重定向配置/缓存目录。
 
     联调实测（py-spy）：
     - frozen calibre 的 worker 会继承 PYTHONPATH，若含 shim 目录可能 import 到
       shim 的 calibre 包而卡死 → 必须剥离。
-    - calibre 启动时会在 %APPDATA%\\calibre 写配置（XMLConfig.commit 走
-      NamedTemporaryFile）；受限环境下写盘失败会无限重试、server 永不监听 →
-      用 CALIBRE_CONFIG_DIRECTORY/CALIBRE_CACHE_DIRECTORY 指到可写目录。
+    - calibre 启动时会在配置目录写文件（XMLConfig.commit 走 NamedTemporaryFile）；
+      目录不可写会无限重试、server 永不监听 → 用
+      CALIBRE_CONFIG_DIRECTORY/CALIBRE_CACHE_DIRECTORY 指到可写目录。
     生产默认落 %LOCALAPPDATA%\\MyBooks\\calibre-{config,cache}；开发可用
     SHIM_CALIBRE_CONFIG_DIR / SHIM_CALIBRE_CACHE_DIR 覆盖（测试启动器指向工作区）。
+    配置目录不可写时（受限环境）回退到系统临时目录；两处都不可写则显式报错，
+    绝不把不可写目录交给 calibre（否则它会挂死而不是报错）。
     """
+    import tempfile
+
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -72,12 +113,29 @@ def _calibre_child_env():
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
         cfg = os.path.join(base, "MyBooks", "calibre-config")
         cache = cache or os.path.join(base, "MyBooks", "calibre-cache")
-    for d in (cfg, cache):
-        if d:
-            os.makedirs(d, exist_ok=True)
+    if not _usable_dir(cfg):
+        fallback = os.path.join(tempfile.gettempdir(), "MyBooks", "calibre-config")
+        if _usable_dir(fallback):
+            cfg = fallback
+            cache = cache or os.path.join(tempfile.gettempdir(), "MyBooks",
+                                          "calibre-cache")
+        else:
+            raise RuntimeError(
+                "calibre 配置目录不可写（%s），且临时目录回退也失败；"
+                "请设置 SHIM_CALIBRE_CONFIG_DIR 到可写目录" % cfg)
     env["CALIBRE_CONFIG_DIRECTORY"] = cfg
-    if cache:
+    if cache and _usable_dir(cache):
         env["CALIBRE_CACHE_DIRECTORY"] = cache
+    # calibre 的 commit/临时文件走系统 TEMP；受限环境下 TEMP 不可写同样会挂死，
+    # 回退到配置目录旁的 tmp（生产环境下 TEMP 正常，不会触发）。
+    tmp = (env.get("TEMP") or env.get("TMP") or tempfile.gettempdir())
+    if not _usable_dir(tmp):
+        fallback_tmp = os.path.join(os.path.dirname(cfg), "calibre-tmp")
+        if _usable_dir(fallback_tmp):
+            env["TEMP"] = env["TMP"] = env["TMPDIR"] = fallback_tmp
+        else:
+            raise RuntimeError(
+                "calibre 临时目录不可写（%s），配置目录回退也失败" % tmp)
     return env
 
 
@@ -100,6 +158,13 @@ class Channel:
         self._proc = None
         self._external = False
         self._lock = threading.RLock()
+        # Phase 2 写通道：单写队列（进程内串行化）。所有写端点经 calibre-server
+        # 执行，服务器 Cache 自身保持一致；write_seq 供读缓存感知外部写。
+        self.write_lock = threading.RLock()
+        self.write_seq = 0
+        # 本地回环不走系统代理（企业代理/VPN 环境下 urllib 默认可能挂起）
+        self._http_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
 
     def _pick_port(self):
         import socket
@@ -124,13 +189,35 @@ class Channel:
             if not self.port:
                 self.port = int(os.environ.get("SHIM_SERVER_PORT") or 0) or self._pick_port()
             self.base_url = "http://127.0.0.1:%d" % self.port
-            # 端口上已有 server（例：上个测试进程的残留/外部启动）→ 直接复用
+            # 端口上已有 server（例：上个测试进程的残留/外部启动）→ 校验书库后复用
             try:
-                st, _ = self.http_raw("/ajax/library-info", timeout=2)
+                st, data = self.http_raw("/ajax/library-info", timeout=2)
                 if st == 200:
-                    self._proc = None
-                    self._external = True
-                    return
+                    info = json.loads(data.decode("utf-8", "replace") or "{}")
+                    lm = info.get("library_map") or {}
+                    mine = None
+                    for name, path in lm.items():
+                        try:
+                            same = os.path.normcase(os.path.abspath(path)) == \
+                                os.path.normcase(self.library)
+                        except Exception:
+                            same = False
+                        if same or name == self.lib_name:
+                            mine = name
+                            break
+                    if mine is not None:
+                        self._proc = None
+                        self._external = True
+                        return
+                    # 端口被其它书库占用：钉死端口则报错，否则换端口重试
+                    if os.environ.get("SHIM_SERVER_PORT"):
+                        raise ChannelError(
+                            "端口 %d 上已有其它书库的 calibre-server（%r），"
+                            "拒绝复用以免读写错库" % (self.port, lm))
+                    self.port = self._pick_port()
+                    self.base_url = "http://127.0.0.1:%d" % self.port
+            except ChannelError:
+                raise
             except Exception:
                 pass
             self._external = False
@@ -160,15 +247,32 @@ class Channel:
                 proc = self._proc
                 self._proc = None
                 tail = self._log_tail(log_path)
+                handle = getattr(self, "_log_handle", None)
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+                    self._log_handle = None
                 if proc and proc.poll() is None:
                     proc.terminate()
                     try:
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+                # calibre-server --enable-local-write 是全局单实例（跨书库）：
+                # 本进程内多个书库测试时，停掉其它库的 server 后重试一次。
+                conflict = ("另一个" in tail or "another" in tail.lower()
+                            or "another calibre program" in tail.lower())
+                if conflict and not getattr(self, "_retried_conflict", False):
+                    self._retried_conflict = True
+                    _stop_other_servers(self)
+                    return self.start_server(timeout)
+                self._retried_conflict = False
                 raise ChannelError(
                     "calibre-server 在 %ss 内未就绪（端口 %d）。日志尾部：\n%s"
                     % (timeout, self.port, tail))
+            self._retried_conflict = False
 
     @staticmethod
     def _log_tail(path, limit=1200):
@@ -223,7 +327,7 @@ class Channel:
 
     def http_raw(self, path, timeout=20):
         url = self.base_url + path
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with self._http_opener.open(url, timeout=timeout) as r:
             return r.status, r.read()
 
     def http_json(self, path, timeout=20):
@@ -236,7 +340,8 @@ class Channel:
         """搜索表达式透传。返回 list[int]；非法表达式=空（与真 calibre 一致不报错）。"""
         try:
             st, data = self.http_raw(
-                f"/ajax/search/{self.lib_name}?query={urlquote(query)}")
+                "/ajax/search/%s?query=%s" % (_urlquote(self.lib_name, safe=""),
+                                              urlquote(query)))
         except urllib.error.HTTPError:
             return []
         if st != 200:
@@ -247,7 +352,9 @@ class Channel:
         return list(body or [])
 
     def ajax_book(self, book_id):
-        return self.http_json(f"/ajax/book/{int(book_id)}/{self.lib_name}")
+        return self.http_json("/ajax/book/%d/%s"
+                              % (int(book_id),
+                                 _urlquote(self.lib_name, safe="")))
 
     def get_binary(self, path, timeout=30):
         try:
@@ -266,7 +373,8 @@ class Channel:
             p = subprocess.run([exe] + [str(a) for a in args],
                                capture_output=True, timeout=timeout,
                                stdin=subprocess.DEVNULL,
-                               env=_calibre_child_env())
+                               env=_calibre_child_env(),
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return (p.returncode,
                     p.stdout.decode("utf-8", "replace"),
                     p.stderr.decode("utf-8", "replace"))
@@ -328,12 +436,109 @@ class Channel:
         except sqlite3.Error:
             return False
 
+    # ---------- 写通道（Phase 2：calibre-server /cdb/* JSON 端点） ----------
+    # 走服务器自己的 Cache 写（与 calibredb/GUI 同一条实现路径）：目录改名、
+    # sort/author_sort 触发维护、FTS、封面/格式落盘语义全部由 calibre 保证。
+    # 端点依据（7.6 源码 srv/cdb.py，9.6 实测一致）：
+    #   POST /cdb/set-fields/{id}   {'changes': {...}}   → 逐字段 db.set_field
+    #   POST /cdb/cmd/add/0         ['empty', metadata] → db.add_books 空书目
+    #   POST /cdb/delete-books/{ids}                     → db.remove_books
+    # JSON 编码沿用 calibre 的 CANARY 协议（datetime/set/Metadata 三种 wrapper）。
+
+    def _write_headers(self):
+        return {"Content-Type": "application/json", "Accept": "application/json"}
+
+    def _write_post(self, path, payload, timeout=120):
+        self.ensure_server()
+        sep = "&" if "?" in path else "?"
+        url = (self.base_url + path + sep + "library_id="
+               + _urlquote(self.lib_name))
+        data = json.dumps(payload, default=_json_enc).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers=self._write_headers())
+        try:
+            with self._http_opener.open(req, timeout=timeout) as r:
+                body = r.read()
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace")
+            raise ChannelError(
+                "写端点 HTTP %s %s: %s" % (e.code, path, text[:600]))
+        except urllib.error.URLError as e:
+            raise ChannelError("写端点连接失败 %s: %s" % (path, e))
+        try:
+            ans = json.loads(body.decode("utf-8")) if body else None
+        except ValueError:
+            raise ChannelError("写端点返回非 JSON: %r" % body[:300])
+        if isinstance(ans, dict) and ans.get("err"):
+            raise ChannelError("calibre 写操作失败: %s\n%s"
+                               % (ans.get("err"),
+                                  (ans.get("tb") or "")[-1500:]))
+        return ans
+
+    def _note_write(self):
+        with self.write_lock:
+            self.write_seq += 1
+
+    def cdb_cmd(self, cmd, args, timeout=120):
+        """通用 /cdb/cmd/{cmd}/0 RPC（返回 result 段）。"""
+        ans = self._write_post("/cdb/cmd/%s/0" % cmd, list(args),
+                               timeout=timeout)
+        if isinstance(ans, dict) and "result" in ans:
+            return ans["result"]
+        return ans
+
+    def set_book_fields(self, book_id, changes, timeout=120):
+        """单书多字段写（GUI 同款端点）。返回受影响 book_id 集合。"""
+        ans = self._write_post(
+            "/cdb/set-fields/%d" % int(book_id),
+            {"changes": changes, "loaded_book_ids": [int(book_id)]},
+            timeout=timeout)
+        self._note_write()
+        if isinstance(ans, dict):
+            return {int(k) for k in ans}
+        return {int(book_id)}
+
+    def add_empty_book(self, mi_dict, timeout=180):
+        """空书目创建（db.add_books 路径）。返回 (book_id, duplicate)。"""
+        ans = self.cdb_cmd(
+            "add", ["empty", {_SER_CANARY: 2, "v": mi_dict}], timeout=timeout)
+        ids, duplicate = ans[0], bool(ans[1])
+        if not ids:
+            raise ChannelError("create_book_entry 未返回 book id")
+        self._note_write()
+        return int(ids[0]), duplicate
+
+    def add_format_upload(self, book_id, fmt, data, timeout=180):
+        """格式上载（base64 进 set-fields，GUI 同款通道）。"""
+        payload = ("data:application/octet-stream;base64,"
+                   + base64.b64encode(data).decode("ascii"))
+        self.set_book_fields(
+            book_id, {"added_formats": [{"ext": str(fmt).upper(),
+                                         "data_url": payload}]},
+            timeout=timeout)
+        return True
+
+    def remove_formats(self, book_id, fmts, timeout=120):
+        self.set_book_fields(
+            book_id, {"removed_formats": [str(f).upper() for f in fmts]},
+            timeout=timeout)
+
+    def delete_books(self, ids, timeout=180):
+        csv = ",".join(str(int(i)) for i in ids)
+        self._write_post("/cdb/delete-books/%s" % csv, None, timeout=timeout)
+        self._note_write()
+
     # ---------- metadata.db 只读直连 ----------
 
-    def sql(self, query, args=()):
+    def _sql_uri(self):
         path = os.path.join(self.library, "metadata.db")
-        uri = pathlib.Path(path).as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        p = path.replace("\\", "/")
+        if p.startswith("//"):  # UNC：file://server/share/...
+            return "file:" + _urlquote(p, safe="/:") + "?mode=ro"
+        return "file:" + _urlquote(p, safe="/:") + "?mode=ro"
+
+    def sql(self, query, args=()):
+        conn = sqlite3.connect(self._sql_uri(), uri=True, timeout=5)
         try:
             return conn.execute(query, args).fetchall()
         finally:
@@ -345,11 +550,15 @@ class Channel:
         return
 
     def db_mtime(self):
-        path = os.path.join(self.library, "metadata.db")
-        try:
-            return os.stat(path).st_mtime
-        except OSError:
-            return 0.0
+        """metadata.db（含 WAL/SHM）的 mtime；写后缓存失效依据。"""
+        best = 0.0
+        for suffix in ("", "-wal", "-shm"):
+            p = os.path.join(self.library, "metadata.db" + suffix)
+            try:
+                best = max(best, os.stat(p).st_mtime)
+            except OSError:
+                pass
+        return best
 
     def load_prefs(self):
         prefs = {}
@@ -360,29 +569,44 @@ class Channel:
                 prefs[key] = val
         return prefs
 
+    def field_meta_all(self):
+        """preferences.field_metadata 全量（标准+自定义+尾部，rec_index 为真值）。
+
+        7.6 建列时 calibre 自己写这份布局；10 列时尾部槽位会整体后移。
+        """
+        fm = self.load_prefs().get("field_metadata") or {}
+        return {str(k): v for k, v in fm.items() if isinstance(v, dict)}
+
+    def effective_field_meta(self):
+        """FieldMetadata 构建源：prefs 全量优先，缺失时回退重建的自定义列。"""
+        return self.field_meta_all() or self.custom_field_meta()
+
     def custom_field_meta(self):
         """自定义列元数据（含 rec_index/colnum/datatype）。
 
-        7.6（生产钉版）：db preferences 的 field_metadata 键为真值来源。
-        9.x 升级库没有该键 → 从 custom_columns 表重建（联调实测 9.6 清空该 pfreference）。
+        7.6（生产钉版）：db preferences 的 field_metadata 为唯一真值。
+        9.x 升级库没有该键 → 从 custom_columns 表重建（含 series 的 _index 槽）。
         """
-        fm = self.load_prefs().get("field_metadata") or {}
-        fm = {k: v for k, v in fm.items() if str(k).startswith("#")}
-        if fm:
-            return fm
+        full = self.field_meta_all()
+        if full:
+            return {k: v for k, v in full.items() if str(k).startswith("#")}
         try:
             rows = self.sql(
                 "SELECT id, label, name, datatype, is_multiple, display "
-                "FROM custom_columns ORDER BY id")
+                "FROM custom_columns ORDER BY label")
+            has_pages = bool(self.sql(
+                "SELECT 1 FROM pragma_table_info('books') WHERE name='pages'"))
         except sqlite3.Error:
             return {}
         out = {}
-        for idx, (cid, label, name, datatype, is_multiple, display) in enumerate(rows):
+        rec = 22 if has_pages else 21
+        for cid, label, name, datatype, is_multiple, display in rows:
             key = "#" + label
             try:
                 disp = json.loads(display) if display else {}
             except Exception:
                 disp = {}
+            rec += 1
             out[key] = {
                 "kind": "field",
                 "table": "custom_column_%d" % int(cid),
@@ -396,29 +620,70 @@ class Channel:
                 "is_multiple": {},
                 "label": label,
                 "name": name,
-                "rec_index": 22 + idx,
+                "rec_index": rec,
                 "search_terms": [key],
                 "link_column": "value",
                 "category_sort": "value",
                 "colnum": int(cid),
             }
+            if datatype == "series":
+                rec += 1
+                out[key + "_index"] = {
+                    "kind": "field", "table": None, "column": None,
+                    "datatype": "float", "display": {}, "is_category": False,
+                    "is_csp": False, "is_custom": False, "is_editable": False,
+                    "is_multiple": {}, "label": label + "_index", "name": "",
+                    "rec_index": rec, "search_terms": [key + "_index"],
+                    "link_column": None, "category_sort": None, "colnum": None,
+                }
         return out
 
     def field_map(self):
-        """合成完整 FIELD_MAP：标准 22 + {colnum: rec_index} + 尾部 4。"""
-        fm = dict(STANDARD_FIELD_MAP)
+        """FIELD_MAP：优先用 preferences 真值布局（rec_index 含尾部槽位）。
+
+        键：标准/尾部字段名、自定义列 colnum(int)、自定义 series 的
+        "<colnum>_index" 槽。prefs 缺失时回退：标准 22 + 自定义按 label 排序，
+        series 列额外 +1，尾部 4 槽。
+        """
+        full = self.field_meta_all()
+        out = {}
+        if full:
+            for key, meta in full.items():
+                rec = meta.get("rec_index")
+                if rec is None:
+                    continue
+                rec = int(rec)
+                colnum = meta.get("colnum")
+                if meta.get("is_custom") and colnum is not None:
+                    out[int(colnum)] = rec
+                elif key.startswith("#") and key.endswith("_index"):
+                    base = full.get(key[:-6]) or {}
+                    if base.get("colnum") is not None:
+                        out["%d_index" % int(base["colnum"])] = rec
+                else:
+                    out[key] = rec
+            return out
+        out.update(STANDARD_FIELD_MAP)
         for meta in self.custom_field_meta().values():
-            fm[int(meta["colnum"])] = int(meta["rec_index"])
-        fm.update(TAIL_FIELD_MAP)
-        return fm
+            if meta.get("colnum") is None:
+                continue
+            out[int(meta["colnum"])] = int(meta["rec_index"])
+        out.update(TAIL_FIELD_MAP)
+        return out
+
+    def row_len(self):
+        fmap = self.field_map()
+        return max(fmap.values()) + 1 if fmap else ROW_LEN
 
     # ---------- 行合成（calibre data.iterall() 等价物，行=定长 list，索引=rec_index） ----------
 
     def build_rows(self):
         custom = self.custom_field_meta()
+        fmap = self.field_map()
+        nrows = self.row_len()
         books = self.sql(
             "SELECT id, title, sort, timestamp, pubdate, uuid, series_index, "
-            "author_sort, path, last_modified FROM books ORDER BY id")
+            "author_sort, path, last_modified, has_cover FROM books ORDER BY id")
         authors_by_book = self._link_names("authors", "books_authors_link",
                                            "name", "author")
         tags_by_book = self._link_names("tags", "books_tags_link", "name", "tag")
@@ -443,75 +708,114 @@ class Channel:
             ident_by_book.setdefault(bid, []).append(f"{typ}:{val}")
         comments_by_book = dict(self.sql("SELECT book, text FROM comments"))
 
-        # 自定义列 {colnum: {book: value}}
-        # schema 分支（实测 7.6）：text/enumeration 型 = custom_column_N(id,value,link)
-        #   + books_custom_column_N_link(id,book,value→FK)；
-        #   int/float/rating/bool/datetime/comments 型 = custom_column_N(id,book,value) 直存
+        # 自定义列 {colnum: {book: value}}（含 series 的 extra 索引）
         custom_values = {}
+        custom_extras = {}
         for meta in custom.values():
+            if meta.get("colnum") is None:
+                continue
             colnum = int(meta["colnum"])
             custom_values[colnum] = self._custom_col_values(colnum)
+            custom_extras[colnum] = self._custom_col_extra(colnum)
 
+        rec = {k: v for k, v in fmap.items() if isinstance(k, str)}
         rows = []
         for (bid, title, sort, timestamp, pubdate, uuid, series_index,
-             author_sort, path, last_modified) in books:
-            row = [None] * ROW_LEN
-            row[0] = bid
-            row[1] = title
+             author_sort, path, last_modified, has_cover) in books:
+            row = [None] * nrows
+            row[rec["id"]] = bid
+            row[rec["title"]] = title
             # calibre 行内 authors 以 "," 连接；作者名内部的逗号存为 "|"（管道约定）
-            row[2] = ",".join(authors_by_book.get(bid, []))
-            row[3] = timestamp
-            row[4] = sizes_by_book.get(bid)
-            row[5] = ratings_by_book.get(bid)
-            row[6] = ",".join(tags_by_book.get(bid, []))
-            row[7] = comments_by_book.get(bid)
-            row[8] = (series_by_book.get(bid) or [None])[0]
-            row[9] = (pubs_by_book.get(bid) or [None])[0]
-            row[10] = series_index
-            row[11] = sort
-            row[12] = author_sort
-            row[13] = ",".join(fmts_by_book.get(bid, []))
-            row[14] = path
-            row[15] = pubdate
-            row[16] = uuid
-            row[17] = os.path.exists(os.path.join(self.library, path, "cover.jpg"))
-            row[18] = ""
-            row[19] = last_modified
-            row[20] = ",".join(ident_by_book.get(bid, []))
-            row[21] = ",".join(langs_by_book.get(bid, []))
+            row[rec["authors"]] = ",".join(
+                a.replace(",", "|") for a in authors_by_book.get(bid, []))
+            row[rec["timestamp"]] = timestamp
+            row[rec["size"]] = sizes_by_book.get(bid)
+            row[rec["rating"]] = ratings_by_book.get(bid)
+            row[rec["tags"]] = ",".join(tags_by_book.get(bid, []))
+            row[rec["comments"]] = comments_by_book.get(bid)
+            row[rec["series"]] = (series_by_book.get(bid) or [None])[0]
+            row[rec["publisher"]] = (pubs_by_book.get(bid) or [None])[0]
+            row[rec["series_index"]] = series_index
+            row[rec["sort"]] = sort
+            row[rec["author_sort"]] = author_sort
+            row[rec["formats"]] = ",".join(fmts_by_book.get(bid, []))
+            row[rec["path"]] = path
+            row[rec["pubdate"]] = pubdate
+            row[rec["uuid"]] = uuid
+            # 真值：cover 行值来自 books.has_cover（不是文件存在性）
+            row[rec["cover"]] = bool(has_cover)
+            row[rec["au_map"]] = ""
+            row[rec["last_modified"]] = last_modified
+            row[rec["identifiers"]] = ",".join(ident_by_book.get(bid, []))
+            row[rec["languages"]] = ",".join(langs_by_book.get(bid, []))
             for meta in custom.values():
+                if meta.get("colnum") is None:
+                    continue
                 colnum = int(meta["colnum"])
-                row[int(meta["rec_index"])] = custom_values[colnum].get(bid)
-            row[31] = None
-            row[32] = None
-            row[33] = ""
-            row[34] = None
+                row[fmap[colnum]] = custom_values[colnum].get(bid)
+                idx_key = "%d_index" % colnum
+                if idx_key in fmap:
+                    row[fmap[idx_key]] = custom_extras[colnum].get(bid)
+            for name, val in (("ondevice", None), ("marked", None),
+                              ("series_sort", ""), ("in_tag_browser", None)):
+                if name in rec and rec[name] < nrows:
+                    row[rec[name]] = val
             rows.append(row)
         return rows
 
+    def _custom_cache_bucket(self):
+        key = (self.db_mtime(), self.write_seq)
+        if getattr(self, "_cc_key", None) != key:
+            self._cc_key = key
+            self._cc = {}
+        return self._cc
+
     def _custom_col_values(self, colnum):
-        """{book: value}，按表 schema 自动分支。"""
+        """{book: value}，按表 schema 自动分支；按 (mtime, write_seq) 缓存。"""
+        cache = self._custom_cache_bucket()
+        if colnum in cache:
+            return cache[colnum][0]
         table = f"custom_column_{colnum}"
+        link = f"books_custom_column_{colnum}_link"
+        values, extras = {}, {}
         try:
             cols = [c[1] for c in self.sql(f"PRAGMA table_info({table})")]
         except sqlite3.OperationalError:
-            return {}
+            cache[colnum] = ({}, {})
+            return cache[colnum][0]
         if "book" in cols:
+            # 直存型：custom_column_N(id, book, value)
             try:
-                return {book: val for book, val in self.sql(
-                    f"SELECT book, value FROM {table}")}
+                for book, val in self.sql(
+                        f"SELECT book, value FROM {table}"):
+                    values[book] = val
             except sqlite3.OperationalError:
-                return {}
-        link = f"books_custom_column_{colnum}_link"
-        try:
-            pairs = self.sql(f"SELECT book, value FROM {link}")
-        except sqlite3.OperationalError:
-            return {}
-        out = {}
-        for book, value_id in pairs:
-            got = self.sql(f"SELECT value FROM {table} WHERE id=?", (value_id,))
-            out[book] = got[0][0] if got else value_id
-        return out
+                pass
+        else:
+            # 链接型：custom_column_N(id, value[, link]) + books_custom_column_N_link(book, value, extra)
+            try:
+                rows = self.sql(
+                    f"SELECT l.book, t.value, l.extra FROM {link} l "
+                    f"JOIN {table} t ON t.id = l.value")
+                for book, val, extra in rows:
+                    values[book] = val
+                    if extra is not None:
+                        extras[book] = extra
+            except sqlite3.OperationalError:
+                try:
+                    for book, val in self.sql(
+                            f"SELECT l.book, t.value FROM {link} l "
+                            f"JOIN {table} t ON t.id = l.value"):
+                        values[book] = val
+                except sqlite3.OperationalError:
+                    pass
+        cache[colnum] = (values, extras)
+        return values
+
+    def _custom_col_extra(self, colnum):
+        """series 型自定义列的索引 {book: extra}。"""
+        self._custom_col_values(colnum)
+        return self._custom_cache_bucket().get(colnum, ({}, {}))[1]
 
     def custom_col_tables(self, colnum):
         """(table 有 book 列?, 存在) —— 供 fields/get_custom 分支。"""
@@ -553,6 +857,16 @@ def get_channel(library, calibre_bin=None, port=0):
 def _stop_all_servers():
     with _singleton_lock:
         chans = list(_singletons.values())
+    for ch in chans:
+        try:
+            ch.stop_server()
+        except Exception:
+            pass
+
+
+def _stop_other_servers(keep):
+    with _singleton_lock:
+        chans = [c for c in _singletons.values() if c is not keep]
     for ch in chans:
         try:
             ch.stop_server()

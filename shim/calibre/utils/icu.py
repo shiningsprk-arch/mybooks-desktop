@@ -16,10 +16,14 @@ def sort_key(s):
 
 
 def lower(s):
-    """calibre.utils.icu.lower：ICU 小写（无 ICU 时用 casefold 兜底）。"""
+    """calibre.utils.icu.lower：ICU 小写（仅大小写映射，不做 NFC/NFD/NFKC 归一）。
+
+    真值语义（test_scan_p0 对拍）：'ÉCOLE'.lower() == 'école'，
+    但 NFC 的 'école' 与 NFD 的 'e\\u0301cole' 不互撞（ICU 不做规范化）。
+    """
     if s is None:
         return ""
-    return unicodedata.normalize("NFC", str(s)).casefold()
+    return str(s).lower()
 
 
 def collator():

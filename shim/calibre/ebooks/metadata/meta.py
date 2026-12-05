@@ -20,8 +20,13 @@ def _ebook_meta_bin():
 
 
 def _run_ebook_meta(args, timeout=120):
+    from ..._shim.channel import _calibre_child_env
+
     p = subprocess.run([_ebook_meta_bin()] + [str(a) for a in args],
-                       capture_output=True, timeout=timeout)
+                       capture_output=True, timeout=timeout,
+                       stdin=subprocess.DEVNULL,
+                       env=_calibre_child_env(),
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return (p.returncode,
             p.stdout.decode("utf-8", "replace"),
             p.stderr.decode("utf-8", "replace"))
@@ -35,6 +40,7 @@ def _parse_get_output(text):
         "publisher": "publisher", "tags": "tags", "series": "series",
         "languages": "languages", "rating": "rating", "published": "pubdate",
         "identifiers": "identifiers", "comments": "comments",
+        "author sort": "author_sort",
     }
     for line in text.splitlines():
         if ":" not in line:
@@ -45,6 +51,38 @@ def _parse_get_output(text):
         if k in key_map and v:
             fields[key_map[k]] = v
     return fields
+
+
+def _split_series(val):
+    """'Series #1.5' → ('Series', 1.5)；无 index 时返回 (val, None)。"""
+    import re
+
+    m = re.match(r"^(.*?)(?:\s*#([0-9.]+))?$", str(val).strip())
+    if not m:
+        return str(val), None
+    try:
+        return m.group(1), (float(m.group(2)) if m.group(2) else None)
+    except ValueError:
+        return m.group(1), None
+
+
+def _read_cover(stream_path):
+    fd, cpath = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    try:
+        rc, _out, _err = _run_ebook_meta(
+            [stream_path, "--get-cover", cpath], timeout=60)
+        if rc == 0 and os.path.exists(cpath) and os.path.getsize(cpath) > 0:
+            with open(cpath, "rb") as f:
+                return f.read() or None
+    except Exception:
+        pass
+    finally:
+        try:
+            os.remove(cpath)
+        except OSError:
+            pass
+    return None
 
 
 def get_metadata(stream, stream_type="", use_libmspack=True,
@@ -67,7 +105,20 @@ def get_metadata(stream, stream_type="", use_libmspack=True,
     fields = _parse_get_output(out)
     mi = Metadata(fields.get("title"))
     if "authors" in fields:
-        mi.authors = string_to_authors(fields["authors"])
+        # ebook-meta 输出 'Name [sort]' 形态，去掉方括号里的排序串
+        raw = fields["authors"]
+        names = []
+        import re
+
+        for part in raw.split("&"):
+            part = part.strip()
+            m = re.match(r"^(.*?)\s*\[[^\]]*\]\s*$", part)
+            names.append((m.group(1) if m else part).strip())
+        mi.authors = [n for n in names if n]
+    if "author_sort" in fields:
+        mi.author_sort = fields["author_sort"]
+    if "title_sort" in fields:
+        mi.title_sort = fields["title_sort"]
     if "publisher" in fields:
         mi.publisher = fields["publisher"]
     if "tags" in fields:
@@ -84,10 +135,32 @@ def get_metadata(stream, stream_type="", use_libmspack=True,
         for part in fields["identifiers"].split(","):
             if ":" in part:
                 k, v = part.split(":", 1)
-                ident[k.strip()] = v.strip()
+                ident[k.strip().lower()] = v.strip()
         mi.identifiers = ident
     mi.comments = fields.get("comments")
-    mi.series = fields.get("series")
+    if "series" in fields:
+        sname, sidx = _split_series(fields["series"])
+        mi.series = sname
+        mi.series_index = sidx
+    if "pubdate" in fields:
+        import datetime
+
+        raw = fields["pubdate"]
+        dt = None
+        try:
+            dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                dt = datetime.datetime.strptime(raw[:10], "%Y-%m-%d")
+            except ValueError:
+                dt = None
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            mi.pubdate = dt
+    cover = _read_cover(stream)
+    if cover:
+        mi.cover_data = ("jpeg", cover)
     return mi
 
 
@@ -107,9 +180,15 @@ def set_metadata(stream, mi, stream_type=None):
     args = [stream]
     if getattr(mi, "title", None):
         args += ["--title", mi.title]
+    if getattr(mi, "title_sort", None):
+        args += ["--title-sort", mi.title_sort]
     authors = getattr(mi, "authors", None)
     if authors:
         args += ["--authors", authors_to_string(authors)]
+    if getattr(mi, "series", None):
+        args += ["--series", mi.series]
+        if getattr(mi, "series_index", None) is not None:
+            args += ["--index", mi.series_index]
     if getattr(mi, "tags", None):
         args += ["--tags", ",".join(mi.tags)]
     if getattr(mi, "rating", None):

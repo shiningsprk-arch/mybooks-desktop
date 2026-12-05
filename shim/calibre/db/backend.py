@@ -31,7 +31,9 @@ class ConnBridge:
 
 class DB:
 
-    PATH_LIMIT = 239  # Windows；7.6 非 frozen Windows 口径
+    # 真值（7.6 backend.py:426）：Windows 40 / 其它 100；库路径上限 75
+    PATH_LIMIT = 40
+    WINDOWS_LIBRARY_PATH_LIMIT = 75
 
     def __init__(self, library_path, *args, **kwargs):
         self.channel = get_channel(library_path)
@@ -72,4 +74,4 @@ class DB:
     def field_metadata(self):
         from .._shim.fieldmeta import FieldMetadata
 
-        return FieldMetadata(self.channel.custom_field_meta())
+        return FieldMetadata(self.channel.effective_field_meta())

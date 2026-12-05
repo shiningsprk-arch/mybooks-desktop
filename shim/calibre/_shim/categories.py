@@ -66,6 +66,29 @@ _CATEGORY_KEY_ORDER = [
     "news", "tags", "identifiers", "ondevice", "search",
 ]
 
+# calibre_langcode_to_name 常用语言显示名（真值 categories 用名称而非 ISO 码）
+_LANG_NAMES = {
+    "zho": "Chinese", "chi": "Chinese", "eng": "English", "jpn": "Japanese",
+    "kor": "Korean", "fra": "French", "fre": "French", "deu": "German",
+    "ger": "German", "rus": "Russian", "spa": "Spanish", "ita": "Italian",
+    "por": "Portuguese", "ara": "Arabic", "hin": "Hindi", "nld": "Dutch",
+    "dut": "Dutch", "pol": "Polish", "swe": "Swedish", "tur": "Turkish",
+    "vie": "Vietnamese", "tha": "Thai", "ind": "Indonesian",
+    "ukr": "Ukrainian", "ces": "Czech", "cze": "Czech", "dan": "Danish",
+    "ell": "Greek", "gre": "Greek", "fin": "Finnish", "heb": "Hebrew",
+    "hun": "Hungarian", "nor": "Norwegian", "ron": "Romanian",
+    "rum": "Romanian", "slo": "Slovak", "slk": "Slovak", "srp": "Serbian",
+    "bul": "Bulgarian", "cat": "Catalan", "hrv": "Croatian",
+    "lat": "Latin", "und": "Unknown", "mul": "Multiple languages",
+}
+
+
+def lang_display(code):
+    """语言 ISO 码 → 显示名（未收录时回退原码）。"""
+    if not code:
+        return code
+    return _LANG_NAMES.get(str(code).lower(), code)
+
 
 def get_categories(channel, field_metadata):
     ch = channel
@@ -74,10 +97,10 @@ def get_categories(channel, field_metadata):
     # news, tags, identifiers, #自定义列（colnum 序）
     out["authors"] = _category_from_table(
         ch, "authors", "authors", "books_authors_link", "author",
-        with_avg_rating=True)
+        with_avg_rating=True, sort_col="sort")
     out["languages"] = _category_from_table(
         ch, "languages", "languages", "books_languages_link", "lang_code",
-        name_col="lang_code")
+        name_col="lang_code", display_func=lang_display)
     out["series"] = _category_from_table(
         ch, "series", "series", "books_series_link", "series")
     out["formats"] = _formats_category(ch)
@@ -115,12 +138,15 @@ def _identifiers_category(ch):
 
 
 def _category_from_table(ch, category, table, link_table, fk_col,
-                         with_avg_rating=False, name_col="name"):
+                         with_avg_rating=False, name_col="name",
+                         display_func=None, sort_col=None):
     from ..utils.icu import sort_key as _sk
 
+    extra_col = ", t.%s" % sort_col if sort_col else ""
     try:
         rows = ch.sql(
-            f"SELECT t.id, t.{name_col}, COUNT(DISTINCT l.book) FROM {table} t "
+            f"SELECT t.id, t.{name_col}{extra_col}, "
+            f"COUNT(DISTINCT l.book) FROM {table} t "
             f"JOIN {link_table} l ON l.{fk_col} = t.id "
             f"GROUP BY t.id")
     except Exception:
@@ -143,11 +169,21 @@ def _category_from_table(ch, category, table, link_table, fk_col,
     except Exception:
         pass
     items = []
-    for tid, name, count in rows:
+    for row in rows:
+        if sort_col:
+            tid, name, _sort_val, count = row
+        else:
+            tid, name, count = row
+            _sort_val = None
         # calibre 作者名管道约定：表内存 |，展示转回 ,
         display = name.replace("|", ",") if category == "authors" else name
+        if display_func is not None:
+            display = display_func(display)
+        sort_val = _sort_val if _sort_val else display
+        if category == "authors":
+            sort_val = str(sort_val).replace("|", ",")
         items.append(Category(display, category, id=tid, count=count,
-                              sort=display, id_set=id_sets.get(tid),
+                              sort=sort_val, id_set=id_sets.get(tid),
                               avg_rating=avg.get(tid)))
     # 真值：条目按 ICU collation 次序（shim 用 sort_key 兜底，CJK 次序为已知差异）
     items.sort(key=lambda it: _sk(it.sort))
@@ -155,20 +191,27 @@ def _category_from_table(ch, category, table, link_table, fk_col,
 
 
 def _rating_category(ch):
+    """真值（7.6 categories merger）：同星数条目**合并**为一个 Tag。"""
     try:
         rows = ch.sql(
             "SELECT r.id, r.rating, COUNT(l.book) FROM ratings r "
             "JOIN books_ratings_link l ON l.rating = r.id GROUP BY r.id")
     except Exception:
         return []
-    items = []
+    groups = {}
     for rid, value, count in rows:
         stars = int(value // 2)
-        name = "\u2605" * stars
-        id_sets = {bid for bid, in ch.sql(
+        g = groups.setdefault(stars, {"ids": [], "books": set()})
+        g["ids"].append(rid)
+        g["books"] |= {bid for bid, in ch.sql(
             "SELECT book FROM books_ratings_link WHERE rating=?", (rid,))}
-        items.append(Category(name, "rating", id=rid, count=count, sort=name,
-                              id_set=id_sets))
+    items = []
+    for stars in sorted(groups):
+        g = groups[stars]
+        name = "\u2605" * stars
+        items.append(Category(name, "rating", id=min(g["ids"]),
+                              count=len(g["books"]), sort=name,
+                              id_set=g["books"]))
     return items
 
 

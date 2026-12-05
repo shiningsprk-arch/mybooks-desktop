@@ -34,7 +34,12 @@ def identify(log=None, abort=None, result=None, title=None, authors=None,
     if authors:
         args += ["--authors", " & ".join(authors)]
     try:
-        p = subprocess.run(args, capture_output=True, timeout=timeout + 20)
+        from ..._shim.channel import _calibre_child_env
+
+        p = subprocess.run(args, capture_output=True, timeout=timeout + 20,
+                           stdin=subprocess.DEVNULL,
+                           env=_calibre_child_env(),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = p.stdout.decode("utf-8", "replace")
     except Exception as e:
         log.warning("identify 桥失败: %s", e)

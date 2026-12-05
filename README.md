@@ -77,3 +77,47 @@ wsl -d Ubuntu-24.04 -- bash -c 'MYBOOKS_CLONE="/mnt/c/.../mybooks源码/mybooks-
 - 测试口径 CONF（REQUIRE_LOGIN 等四项）与 `BookDownload` 的 Windows root 补丁：
   见启动器注释（Phase 3 平台适配层应把 root 补丁固化）。
 
+## Phase 2 写路径（2026-12-05 完成）
+
+**写通道 = calibre-server 的 `/cdb/*` JSON 端点**（不经 calibredb spawn）——与
+calibredb/GUI 同一条服务器 Cache 实现路径，目录改名、sort/author_sort 维护、FTS、
+封面/格式落盘语义全部由 calibre 自己保证：
+
+| 操作 | 端点 |
+|---|---|
+| 单书多字段（含 cover base64、added/removed_formats） | `POST /cdb/set-fields/{id}` |
+| 空书目（Metadata CANARY wrapper） | `POST /cdb/cmd/add/0` → `['empty', mi]` |
+| 删书（垃圾桶） | `POST /cdb/delete-books/{ids}` |
+| 自定义列/系列 | 同 set-fields，`#label` / `#label_index` |
+
+`Channel.write_lock`（RLock）串行化所有写；`write_seq` 驱动读缓存失效（行缓存按
+`(db_mtime, write_seq)` 失效）。JSON 协议沿用 calibre `serialize.CANARY`（datetime /
+set / Metadata 包装），JSON 请求头即可被服务器接受（无需 msgpack）。
+
+实现面：
+- `Cache`：`set_field`（series "Name [1.5]" 拆写 index）、`remove_formats`、
+  `rename_items`（逐书值替换，merge/大小写语义）、`set_cover`、`set_metadata`、
+  `has_format`、回收站 `list_trash_entries`/`delete_trash_entry`。
+- `LibraryDatabase`：`set_metadata`（7.6 逐字段规则：force_changes/identifiers 合并/
+  user_metadata + #col_index extra）、`set_tags`、`set_custom`、`set_cover`、
+  `delete_book`、`add_format`（流/路径双形态）、`import_book`、`create_book_entry`。
+- 读侧同步补齐（Phase 1 review P0/P1）：prefs 动态 FIELD_MAP（10+ 列尾部槽位）、
+  自定义 series `#x_index`→link.extra、`Metadata.isbn` 赋值/`language`、get_metadata
+  `cover_as_data`、`formats(verify_formats)`、categories 语言显示名/评分合并、
+  `books_with_same_title` 走 icu_lower、gdad `prefix/authors_as_string/
+  convert_to_local_tz`、PATH_LIMIT=40/75 等。
+
+**验收（2026-12-05）**：
+- `tests/` 35 passed（含 `test_shim_write.py` 11 项写 round-trip + 10 列/自定义
+  series 回归）。
+- mybooks `tests/test_calibre_fast.py` 25 passed（真实写语义：set_field/set_metadata/
+  set_cover + 行缓存跟随）；test_main 两侧 16 failed/49 passed/1 skipped 同集。
+- 对拍 34 op：0 未解释差异，2 known（db mtime 随库拷贝、封面 mtime）。
+- 写相关套件（upload/admin/core_api/scan/word_count/catalog/folder）Windows 侧
+  只剩与 WSL 基线同源的失败（上游测试漂移/测试库 WAL 状态耦合；`tests/library/*.db-wal`
+  会让旧行重放，启动器默认保留历史行为，`MYBOOKS_TEST_CLEAN_WAL=1` 可强制清）。
+
+遗留 Phase 3：回收站恢复 `move_book_from_trash`、`remove_formats(db_only)`、
+`delete_book(permanent)`、`create_book_entry(force_id)`、`metadata_to_opf` 完整 OPF、
+D 区插件元数据（cbz/djvu/uvz）、prefs sidecar 不影响服务器。
+

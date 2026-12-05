@@ -38,6 +38,23 @@ webserver.main.CONF["ENABLE_AUTO_NEW_USER_APPROVAL"] = True
 
 import pytest  # noqa: E402
 
+
+def _clean_test_db_sidecars():
+    """与 Windows 启动器一致：清掉遗留 WAL/SHM，避免旧 WAL 重放污染新拷贝的库。"""
+    lib = os.path.join(CLONE, "tests", "library")
+    if not os.path.isdir(lib):
+        return
+    for name in os.listdir(lib):
+        if name.endswith(".db-wal") or name.endswith(".db-shm"):
+            try:
+                os.remove(os.path.join(lib, name))
+            except OSError:
+                pass
+
+
+if os.environ.get('MYBOOKS_TEST_CLEAN_WAL'):
+    _clean_test_db_sidecars()
+
 args = sys.argv[1:] or ["tests/test_main.py", "-q"]
 resolved = []
 for a in args:

@@ -5,9 +5,9 @@
 1) WSL 预览用 PYTHONPATH=/usr/lib/calibre 让 calibre 提前可导入；
    Windows 侧等价物 = PYTHONPATH 指向 shim 目录（也即 path-calibre 的挂载点）。
 2) mybooks 测试代码硬编码 /tmp、/data 路径（WSL 口径）。Windows 盘根写入受
-   本机策略限制，故用 subst 把工作区内目录映射成 X:，并 chdir 到 X:\ —— 
-   '/tmp'、'/data' 会解析为 X:\tmp、X:\data（落在工作区，可写）。
-   同时把 TEMP/TMP 指向 X:\tmp，让 calibre 子进程的临时目录也落工作区。
+   本机策略限制，故用 subst 把工作区内目录映射成 X:，并 chdir 到 X:/ —— 
+   '/tmp'、'/data' 会解析为 X:/tmp、X:/data（落在工作区，可写）。
+   同时把 TEMP/TMP 指向 X:/tmp，让 calibre 子进程的临时目录也落工作区。
 
 用法（Windows，venv python）：
   _spike-lib\\venv-win\\Scripts\\python.exe mybooks-desktop\\tools\\run_mybooks_tests_win.py tests/test_main.py -q
@@ -15,7 +15,7 @@
   MYBOOKS_CLONE   mybooks 克隆根（默认 ../../mybooks源码/mybooks-latest）
   MYBOOKS_SHIM    shim 根（默认 ../shim，必须包含 calibre/ 包）
   MYBOOKS_WINROOT subst 根（默认 ../_spike-lib/winroot）
-  SHIM_CALIBRE_BIN  calibre bin 目录（默认 D:\download\calibre）
+  SHIM_CALIBRE_BIN  calibre bin 目录（默认 D:/download/calibre）
   SHIM_SERVER_PORT  calibre-server 端口（默认 18081）
 """
 import os
@@ -47,7 +47,12 @@ for sub in ("tmp", "data/books/settings", "data/books/progress",
             "data/books/extract", "data/books/library", "data/cache"):
     os.makedirs(os.path.join(WINROOT, *sub.split("/")), exist_ok=True)
 subprocess.run(["subst", DRIVE, WINROOT], check=False)
-os.chdir(DRIVE + "\\")
+if not os.path.isdir(DRIVE + os.sep):
+    # 受限环境里 Python 子进程直接 subst 可能被拒绝；cmd.exe 通道通常可用
+    subprocess.run(["cmd", "/c", "subst", DRIVE, WINROOT], check=False)
+if not os.path.isdir(DRIVE + os.sep):
+    sys.exit(f"无法建立 {DRIVE} -> {WINROOT} 映射（subst 被拒绝）")
+os.chdir(DRIVE + os.sep)
 
 # ---- calibre 导入面 ----
 sys.path.insert(0, SHIM)
@@ -112,6 +117,24 @@ def _idempotent_patch_start(self):
 _mock_patch.start = _idempotent_patch_start
 
 import pytest  # noqa: E402
+
+
+def _clean_test_db_sidecars():
+    """清掉上次测试遗留的 SQLite WAL/SHM（否则 setUpModule copyfile 后用旧 WAL
+    重放，会复活已删除的行，造成 items.book_id UNIQUE 等假失败）。"""
+    lib = os.path.join(CLONE, "tests", "library")
+    if not os.path.isdir(lib):
+        return
+    for name in os.listdir(lib):
+        if name.endswith(".db-wal") or name.endswith(".db-shm"):
+            try:
+                os.remove(os.path.join(lib, name))
+            except OSError:
+                pass
+
+
+if os.environ.get('MYBOOKS_TEST_CLEAN_WAL'):
+    _clean_test_db_sidecars()
 
 args = sys.argv[1:] or ["tests/test_main.py", "-q"]
 # 相对测试路径按克隆根解析（cwd 已切到 X:\）

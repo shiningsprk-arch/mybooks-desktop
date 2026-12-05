@@ -20,14 +20,20 @@ class FieldMetadata(dict):
         "timestamp", "title", "uuid",
     ]
 
-    def __init__(self, custom_meta):
+    def __init__(self, meta):
         super().__init__()
-        # 标准字段：7.6 真值常量（含 news 这个 kind=category 的特殊条目）
-        for key, meta in _STANDARD_META.items():
-            self[key] = dict(meta)
-        # 自定义列：db preferences 里的 field_metadata（calibre 自己维护）
-        for key, meta in (custom_meta or {}).items():
-            self[str(key)] = dict(meta)
+        full = meta or {}
+        # 标准字段：7.6 真值常量；rec_index 以 prefs 布局为准（10+ 自定义列时
+        # 尾部槽位会整体后移，硬编码会撞上自定义列）
+        for key, m in _STANDARD_META.items():
+            self[key] = dict(m)
+            f = full.get(key)
+            if isinstance(f, dict) and f.get("rec_index") is not None:
+                self[key]["rec_index"] = f["rec_index"]
+        # 自定义列（prefs 里的 #label / #label_index 原样收录）
+        for key, m in full.items():
+            if str(key).startswith("#") or m.get("is_custom"):
+                self[str(key)] = dict(m)
         self._sortable = None
 
     # ---- calibre 兼容面 ----

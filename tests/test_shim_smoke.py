@@ -3,7 +3,7 @@
 
 环境门槛（缺则 skip）：
 - SPIKE_LIB_DIR 指向夹具库（默认 _spike-lib/library76 存在即跑）
-- 本机有 calibre bin（SHIM_CALIBRE_BIN / D:\download\calibre）
+- 本机有 calibre bin（SHIM_CALIBRE_BIN / D:/download/calibre）
 """
 import os
 import sys
@@ -11,6 +11,12 @@ import sys
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# calibre 子进程配置/缓存必须可写（受限环境下会自动回退，但测试固定落工作区）
+_SPIKE = os.path.join(os.path.dirname(REPO), "_spike-lib")
+os.environ.setdefault("SHIM_CALIBRE_CONFIG_DIR",
+                      os.path.join(_SPIKE, "shim-test-config"))
+os.environ.setdefault("SHIM_CALIBRE_CACHE_DIR",
+                      os.path.join(_SPIKE, "shim-test-cache"))
 sys.path.insert(0, os.path.join(REPO, "shim"))
 
 from calibre.db.legacy import LibraryDatabase  # noqa: E402

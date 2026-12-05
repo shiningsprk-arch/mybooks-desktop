@@ -8,3 +8,8 @@ dist/
 build/
 
 # 测试书路径等本机环境信息不出现在任何提交文件里（spike_lib.py 用环境变量或本地默认值，README 说明）
+
+# Phase 2 运行时/探针产物
+_spike-lib/
+MyBooks/
+calibre-cover-*.jpg
