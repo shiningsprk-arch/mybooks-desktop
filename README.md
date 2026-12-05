@@ -17,7 +17,7 @@ mybooks 的 Windows 原生桌面端（免 WSL、免单独安装 Calibre、跟随
 （代码未修改，经上游 `--path-calibre` 挂载点加载 shim）。合规说明与来源见
 `installer/licenses/NOTICE.txt`；安装包内会带 GPL 全文与 calibre 源码地址。
 
-## 架构（路线三：纯原生 Windows 后端）
+## 架构（纯原生 Windows 后端）
 
 ```
 Tauri 壳（tray/单实例/健康检查/首启向导）
