@@ -14,8 +14,10 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SPIKE = os.path.join(os.path.dirname(REPO), "_spike-lib")
-_SRC = os.path.join(_SPIKE, "library76")
+# 夹具库可由 MYBOOKS_TEST_LIB 覆盖（CI 用 tools/make_test_fixture.py 现建 7.6 库）
+_SRC = os.environ.get("MYBOOKS_TEST_LIB") or os.path.join(_SPIKE, "library76")
 _LIB = os.path.join(_SPIKE, "write-test-lib")
+_BOOKS = os.environ.get("MYBOOKS_TEST_BOOKS") or os.path.join(_SPIKE, "fixture-books")
 os.environ.setdefault("SHIM_CALIBRE_CONFIG_DIR",
                       os.path.join(_SPIKE, "shim-test-config"))
 os.environ.setdefault("SHIM_CALIBRE_CACHE_DIR",
@@ -30,8 +32,8 @@ pytestmark = pytest.mark.skipif(
     reason="夹具书库不存在：%s" % _SRC,
 )
 
-_EPUB1 = os.path.join(_SPIKE, "fixture-books", "到灯塔去.epub")
-_EPUB2 = os.path.join(_SPIKE, "fixture-books", "吃吃白相相.epub")
+_EPUB1 = os.path.join(_BOOKS, "到灯塔去.epub")
+_EPUB2 = os.path.join(_BOOKS, "吃吃白相相.epub")
 
 
 def _jpeg():

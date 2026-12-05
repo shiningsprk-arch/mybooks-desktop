@@ -348,9 +348,11 @@ ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-des
   WebView2 用户数据目录，便于受限环境/测试）。
 - **安装器**（`installer/mybooks-desktop.iss`）：`{localappdata}\Programs\MyBooks`，
   最低权限安装；卸载先 taskkill 壳/backend/calibre-server；数据目录不动。
-- **第三方**（`installer/fetch_vendor.ps1`）：calibre portable 7.6.0 静默解包
-  （真实 URL/版本）、ffmpeg essentials、GPL-3.0 全文与来源说明；calibre 以**未修改的
-  独立程序**分发（GPL-3 合规见 `installer/licenses/NOTICE.txt`）。
+- **第三方**（`installer/fetch_vendor.ps1`）：calibre portable 7.6.0 自动化安装
+  （该安装器没有 `/S`，`argv[1]` 即目标目录，且要求 `<target>\Calibre Portable`
+  全路径 <59 字符，故用 `C:\mb-calibre-portable` 短路径再拷进 stage）、ffmpeg
+  essentials、GPL-3.0 全文与来源说明；calibre 以**未修改的独立程序**分发（GPL-3
+  合规见 `installer/licenses/NOTICE.txt`）。
 
 ### CI（GitHub Actions，安装包只在这里编译）
 

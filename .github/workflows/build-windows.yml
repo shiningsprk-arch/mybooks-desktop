@@ -118,6 +118,9 @@ jobs:
         shell: pwsh
         run: ./installer/fetch_vendor.ps1 -Stage dist/vendor
 
+      - name: Build synthetic test fixture (calibre 7.6)
+        run: python tools/make_test_fixture.py --calibre-bin dist\vendor\calibre
+
       - name: Shim tests against bundled calibre 7.6
         env:
           SHIM_CALIBRE_BIN: ${{ github.workspace }}\dist\vendor\calibre
