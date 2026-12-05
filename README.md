@@ -359,9 +359,11 @@ ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-des
 `.github/workflows/build-windows.yml`（`workflow_dispatch` 或 `v*` tag）：
 checkout 上游 mybooks ref → Python 3.13 + mybooks requirements + requirements-desktop →
 Node 18 `npm ci && npm run build-spa` → `tools/build_backend.py` → Rust + `tauri build
---no-bundle` → `fetch_vendor.ps1` → **`pytest tests`（`SHIM_CALIBRE_BIN` 指向刚解包的
-calibre 7.6，跑完整 shim 矩阵，含 bridge/写 round-trip）** → `stage_release.py` →
-`choco install innosetup` → ISCC → 上传 artifact。缓存 pip/npm/cargo，避免重复解析依赖。
+--no-bundle` → `fetch_vendor.ps1` → `tools/make_test_fixture.py`（用解包出的 7.6
+calibredb 现场建 6 本合成书 + 9 个自定义列 + 种子值）→ **`pytest tests`**
+（`SHIM_CALIBRE_BIN` 指向 calibre 7.6，跑完整 shim 矩阵，含 smoke/写 round-trip/
+bridge）→ `stage_release.py` → `choco install innosetup` → ISCC → 上传 artifact。
+缓存 pip/npm/cargo，避免重复解析依赖。
 
 ### Phase 4 已知遗留
 

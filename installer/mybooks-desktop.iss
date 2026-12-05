@@ -51,7 +51,8 @@ RestartApplications=no
 MinVersion=10.0.19041
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; Inno 官方安装包不带简体中文，ChineseSimplified.isl 从 jrsoftware/issrc 取来随仓
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
