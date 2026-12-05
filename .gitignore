@@ -13,3 +13,13 @@ build/
 _spike-lib/
 MyBooks/
 calibre-cover-*.jpg
+pytest-of-*/
+
+# Phase 4 桌面壳/打包产物
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/.cargo/
+
+# 测试临时目录（本机 TEMP 指向不可写路径时的兜底）与 jieba 缓存
+tests/.tmp/
+jieba.cache

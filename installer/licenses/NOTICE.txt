@@ -1,0 +1,38 @@
+MyBooks Desktop — 第三方组件与许可说明
+========================================
+
+本安装包捆绑/分发以下第三方组件，均为**未修改的独立程序**：
+
+1. calibre 7.6（portable 版）
+   - 主页：https://calibre-ebook.com
+   - 源码：https://github.com/kovidgoyal/calibre/tree/v7.6.0
+   - 许可：GPL-3.0（全文见 licenses/GPL-3.0.txt）
+   - 说明：以独立可执行程序（calibre-server.exe / calibredb.exe /
+     ebook-meta.exe / ebook-convert.exe）方式调用，未修改、未静态链接。
+     按 GPL-3.0 要求提供对应版本源码获取地址（见
+     licenses/THIRD-PARTY-SOURCES.txt）。
+
+2. FFmpeg（gyan.dev essentials 构建）
+   - 许可：GPL-3.0-or-later
+   - 说明：仅用于 WMA -> MP3 转码，以独立进程调用；许可与来源见
+     licenses/ 内 FFMPEG-* 与 THIRD-PARTY-SOURCES.txt。
+
+3. MyBooks（PoxenStudio/mybooks）
+   - 许可：BSD-2-Clause
+   - 说明：本安装包内嵌的是上游代码的未修改副本；桌面适配通过
+     `--path-calibre` 挂载点（上游本就提供的扩展位）加载独立 shim 包，
+     不修改上游源码。
+
+4. mybooks-desktop shim / Tauri 壳（本仓）
+   - 许可：AGPL-3.0（全文见 LICENSE / MYBOOKS-DESKTOP-AGPL-3.0.txt）。
+   - shim/calibre 为 clean-room 重写：只调用 calibre 的公开 Python API、
+     HTTP 端点与 CLI，不复制 calibre 源码。
+   - 备注：书库 UTF-8 路径/文件名命名规则（截断预算、Windows 保留名等）
+     的语义来自 mybooks 的 BSD-2 `utf8_construct_path_name`（该函数注释
+     自述其源自 calibre 的命名实现）。该段仅做独立实现；本仓以 AGPL-3.0
+     发布，与 GPL-3.0/BSD-2 来源链兼容。
+   - Tauri 壳：见 https://tauri.app（MIT/Apache-2.0）。
+
+5. Python 运行时与依赖（PyInstaller 收集）
+   - 各依赖许可见其发行包；主要依赖（tornado、SQLAlchemy、Pillow、
+     lxml、PyMuPDF、opencc、pypinyin、watchdog 等）均为宽松/兼容许可。

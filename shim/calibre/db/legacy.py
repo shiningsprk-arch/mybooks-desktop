@@ -5,6 +5,7 @@ get_data_as_dict 从合成行构建（顺序 = data 行序，sort() 后保持一
 搜索走 calibre-server ajax（表达式原样透传）。
 datetime 真值语义：行内 UTC 字符串 → gdad 本地时区 aware；get_metadata UTC aware。
 """
+import base64
 import datetime
 import os
 
@@ -423,7 +424,7 @@ class LibraryDatabase:
             for a in (mi.authors or []):
                 authors += _string_to_authors(a)
             if not authors:
-                authors = [_("Unknown")]
+                authors = ["Unknown"]
             changes["authors"] = authors
             authors_changed = True
 
@@ -489,7 +490,23 @@ class LibraryDatabase:
 
         if changes:
             with self.channel.write_lock:
-                self.channel.set_book_fields(bid, changes)
+                if ignore_errors:
+                    # 真值逐字段 protected_set_field：单字段失败继续写其它字段
+                    import logging
+                    import traceback
+
+                    for field, value in changes.items():
+                        try:
+                            self.channel.set_book_fields(
+                                bid, {field: value}, allow_case_change=False)
+                        except Exception:
+                            logging.warning(
+                                "set_metadata 字段 %s 写入失败（ignore_errors）",
+                                field)
+                            traceback.print_exc()
+                else:
+                    self.channel.set_book_fields(bid, changes,
+                                                 allow_case_change=False)
             self.data.invalidate()
         return None
 
@@ -561,12 +578,14 @@ class LibraryDatabase:
 
     def delete_book(self, book_id, notify=True, commit=True, permanent=False,
                     do_clean=True):
-        if permanent:
-            raise NotImplementedError(
-                "shim delete_book 暂不支持 permanent=True（垃圾桶删除为默认路径）")
         bid = int(book_id)
         with self.channel.write_lock:
-            self.channel.delete_books([bid])
+            if permanent:
+                # stock /cdb/delete-books 固定走垃圾桶（Cache.remove_books
+                # 默认 permanent=False）；永久删除经 server 侧 bridge 命令。
+                self.channel.remove_books_permanent([bid])
+            else:
+                self.channel.delete_books([bid])
         self.data.books_deleted((bid,))
 
     def add_format(self, index, fmt, stream, index_is_id=False, path=None,
@@ -601,14 +620,26 @@ class LibraryDatabase:
 
     def create_book_entry(self, mi, cover=None, add_duplicates=True,
                           force_id=None):
+        if not add_duplicates and self._has_book(mi):
+            return None
         if force_id is not None:
-            raise NotImplementedError(
-                "shim create_book_entry 暂不支持 force_id")
+            # stock /cdb/cmd/add 不支持指定 id；经 server 侧 bridge 命令调
+            # Cache.create_book_entry(force_id=...)。cover 走 base64 参数。
+            cover_b64 = None
+            if cover is not None:
+                cover_b64 = base64.b64encode(cover).decode("ascii")
+            with self.channel.write_lock:
+                ans = self.channel.create_book_entry(
+                    _mi_to_dict(mi), cover_b64=cover_b64,
+                    add_duplicates=bool(add_duplicates), force_id=int(force_id))
+            book_id = (ans or {}).get("book_id")
+            if book_id is None:
+                return None
+            self.data.books_added((int(book_id),))
+            return int(book_id)
         if cover is not None:
             mi = mi.deepcopy()
             mi.cover_data = (None, cover)
-        if not add_duplicates and self._has_book(mi):
-            return None
         md = _mi_to_dict(mi)
         with self.channel.write_lock:
             book_id, _dup = self.channel.add_empty_book(md)
@@ -620,17 +651,27 @@ class LibraryDatabase:
         if not title:
             return False
         try:
-            rows = self.channel.sql(
-                "SELECT 1 FROM books WHERE lower(title)=lower(?)", (title,))
+            rows = self.channel.sql("SELECT title FROM books")
         except Exception:
             return False
-        return bool(rows)
+        # real 用 icu_lower+strip；SQLite lower() 只折 ASCII，unicode 标题会漏判
+        from ..utils.icu import lower as _icu_lower
+
+        target = _icu_lower(str(title).strip())
+        return any(_icu_lower(str(row[0] or "").strip()) == target
+                   for row in rows)
 
     def close(self):
         pass
 
     def _id_from_index(self, idx):
-        raise ValueError("shim 只支持 index_is_id=True")
+        """真值：index = 当前 data 行序（sort() 后随之变化）中的位置。"""
+        fmap = self.channel.field_map()
+        self.data._ensure_rows()
+        idx = int(idx)
+        if idx < 0 or idx >= len(self.data._rows):
+            raise IndexError(idx)
+        return self.data._rows[idx][fmap["id"]]
 
 
 def _local(dt):
@@ -660,8 +701,17 @@ def _b64(data):
 
 
 def _string_to_authors(a):
-    """calibre string_to_authors：'A & B' → ['A', 'B']。"""
-    return [x.strip() for x in str(a).split("&") if x.strip()]
+    """calibre string_to_authors：'A & B' / 'A and B' → ['A', 'B']，
+    '&&' 是字面 &（真值 ebooks/metadata/__init__.py:27-35）。"""
+    import re
+
+    raw = str(a or "")
+    if not raw:
+        return []
+    raw = raw.replace("&&", "\uffff")
+    raw = re.sub(r"(?i),?\s+(and|with)\s+", "&", raw)
+    return [x.strip().replace("\uffff", "&") for x in raw.split("&")
+            if x.strip()]
 
 
 def _author_sort_from_authors(authors):

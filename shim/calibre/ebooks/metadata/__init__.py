@@ -3,9 +3,9 @@
 
 
 def fmt_sidx(val, fmt="%.2f", is_multiple=False, join=", ", max=10000.0):
-    """series_index 显示格式化：整数不带小数，浮点按 fmt。"""
+    """series_index 显示格式化：整数不带小数，浮点按 fmt；None 真值 '1'。"""
     if val is None:
-        return ""
+        return "1"
     try:
         f = float(val)
     except (TypeError, ValueError):
@@ -43,13 +43,19 @@ def check_isbn(isbn):
 
 
 def authors_to_string(authors):
-    """作者列表 → 'A & B' 形态（calibre 惯例 & 分隔）。"""
+    """作者列表 → 'A & B' 形态；作者名内 & 按真值转义为 &&。"""
     if isinstance(authors, str):
         return authors
-    return " & ".join(authors or [])
+    return " & ".join(a.replace("&", "&&") for a in (authors or []) if a)
 
 
 def string_to_authors(author_string):
+    """真值算法：&& 是字面 &；', and ', ' with ' 视作分隔符。"""
+    import re
+
     if not author_string:
         return []
-    return [a.strip() for a in author_string.split("&") if a.strip()]
+    raw = str(author_string).replace("&&", "\uffff")
+    raw = re.sub(r"(?i),?\s+(and|with)\s+", "&", raw)
+    return [a.strip().replace("\uffff", "&") for a in raw.split("&")
+            if a.strip()]

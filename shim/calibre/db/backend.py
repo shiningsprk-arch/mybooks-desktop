@@ -39,6 +39,8 @@ class DB:
         self.channel = get_channel(library_path)
         self.library_path = self.channel.library
         self.prefs = PrefsFacade(self.channel)
+        self._path_name_fn = self._default_path_name
+        self._file_name_fn = self._default_file_name
 
     @property
     def dbpath(self):
@@ -47,9 +49,33 @@ class DB:
 
         return os.path.join(self.library_path, "metadata.db")
 
-    def construct_path_name(self, book_id, title, author):
-        """默认书库目录名（calibre utf8 模式口径：保留 Unicode，仅替换非法字符）。
-        mybooks 启动期会按 BOOK_NAMES_FORMAT 覆盖此方法。"""
+    # mybooks main.py 启动期会做
+    #   cache.backend.construct_path_name = utf8_construct_path_name   # utf8
+    #   cache.backend.construct_path_name = new_construct_path_name    # topdir
+    # （bind_utf8_book_names / bind_topdir_book_names）。用 property setter
+    # 观察这次赋值，把模式记到 Channel；真正生效的命名由 calibre-server
+    # 子进程里的 bridge 插件完成（见 _shim/server_plugin.py）。
+    @property
+    def construct_path_name(self):
+        return self._path_name_fn
+
+    @construct_path_name.setter
+    def construct_path_name(self, fn):
+        self._path_name_fn = fn
+        name = getattr(fn, "__name__", "")
+        self.channel.book_names_format = (
+            "utf8" if name == "utf8_construct_path_name" else "default")
+
+    @property
+    def construct_file_name(self):
+        return self._file_name_fn
+
+    @construct_file_name.setter
+    def construct_file_name(self, fn):
+        self._file_name_fn = fn
+
+    def _default_path_name(self, book_id, title, author):
+        """默认书库目录名（calibre utf8 模式口径：保留 Unicode，仅替换非法字符）。"""
         def _safe(s):
             import re
 
@@ -57,7 +83,7 @@ class DB:
 
         return "%s/%s (%d)" % (_safe(author), _safe(title), book_id)
 
-    def construct_file_name(self, book_id, title, author, extlen=10):
+    def _default_file_name(self, book_id, title, author, extlen=10):
         """默认书名文件名（title - author，utf8 口径）。"""
         def _safe(s):
             import re

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "mybooks desktop main window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

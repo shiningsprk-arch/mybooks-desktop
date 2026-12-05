@@ -211,8 +211,8 @@ def test_create_import_add_remove_delete(db):
     assert ap and os.path.exists(ap)
     db2.close()
 
-    # remove_formats（Cache 形态）
-    db.new_api.remove_formats({bid: ["EPUB"]})
+    # remove_formats（Cache 形态）：返回值只含实际删除的格式
+    assert db.new_api.remove_formats({bid: ["EPUB"]}) == {bid: {"EPUB"}}
     db2 = fresh()
     assert db2.new_api.formats(bid) == ()
     assert not os.path.exists(ap)
@@ -328,3 +328,92 @@ def test_ten_columns_and_custom_series():
     finally:
         db.channel.stop_server()
         db.close()
+
+
+# ---------- Phase 2 review 回归（P0/P1） ----------
+
+def test_space_library_import_and_search():
+    """P0：书库目录名含空格时 library_id 必须 replace(' ','_')。
+
+    calibre-server 的 library_id = basename.replace(' ', '_')
+    （srv/library_broker.py library_id_from_path）；用原始 basename 会让
+    /cdb/cmd/add（strict）404、/ajax/search 404 被吞成空集。
+    """
+    lib = os.path.join(_SPIKE, "write-test-space lib")
+    if os.path.isdir(lib):
+        shutil.rmtree(lib)
+    shutil.copytree(_SRC, lib)
+    db = LibraryDatabase(lib)
+    try:
+        bid = db.create_book_entry(Metadata("Space 标题", ["Space 作者"]))
+        assert bid
+        ids = db.search_getting_ids('title:"Space 标题"', "")
+        assert bid in ids
+        got = db.get_data_as_dict(ids=[bid])[0]
+        assert got["title"] == "Space 标题"
+    finally:
+        db.channel.stop_server()
+        db.close()
+
+
+def test_set_metadata_empty_authors(db):
+    """作者全清空 → Unknown（real cache.py:1843），且不能抛 NameError。"""
+    mi = db.get_metadata(1, index_is_id=True)
+    mi.authors = []
+    db.set_metadata(1, mi, force_changes=True)
+    db2 = fresh()
+    assert list(db2.get_metadata(1, index_is_id=True).authors) == ["Unknown"]
+    db2.close()
+
+
+def test_tag_case_change_guard(db):
+    """allow_case_change=False：不得改掉共享 item 的既有大小写。"""
+    api = db.new_api
+    api.set_field("tags", {2: ["CaseTag"]}, allow_case_change=False)
+    api.set_field("tags", {3: ["casetag"]}, allow_case_change=False)
+    db2 = fresh()
+    assert list(db2.get_metadata(2, index_is_id=True).tags) == ["CaseTag"]
+    assert list(db2.get_metadata(3, index_is_id=True).tags) == ["CaseTag"]
+    db2.close()
+
+    # allow_case_change=True 才与真值一致地改 item 名（影响所有共享书）
+    api.set_field("tags", {3: ["casetag"]}, allow_case_change=True)
+    db3 = fresh()
+    assert list(db3.get_metadata(2, index_is_id=True).tags) == ["casetag"]
+    db3.close()
+
+
+def test_gif_cover_converted(db):
+    """GIF/BMP 封面：服务器只收 jpeg/png，shim 需先转 JPEG（real 用 Qt 转）。"""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("P", (24, 32), 3).save(buf, "GIF")
+    mi = db.get_metadata(4, index_is_id=True)
+    mi.cover_data = ("gif", buf.getvalue())
+    db.set_metadata(4, mi)
+
+    db2 = fresh()
+    got = db2.get_metadata(4, index_is_id=True)
+    assert got.has_cover == "Yes"
+    cover_path = os.path.join(_LIB, got.path, "cover.jpg")
+    assert os.path.exists(cover_path)
+    db2.close()
+
+
+def test_create_book_entry_unicode_duplicate(db):
+    """非 ASCII 标题判重（真值 icu_lower，SQLite lower 只折 ASCII）。"""
+    mi = Metadata("Книга Тест", ["Автор Тест"])
+    first = db.create_book_entry(mi)
+    assert first
+    assert db.create_book_entry(mi, add_duplicates=False) is None
+    db.delete_book(first)
+
+
+def test_string_to_authors_escape():
+    from calibre.db.legacy import _string_to_authors
+
+    assert _string_to_authors("A & B") == ["A", "B"]
+    assert _string_to_authors("A && B") == ["A & B"]
+    assert _string_to_authors("Jane Doe and John Smith") == [
+        "Jane Doe", "John Smith"]

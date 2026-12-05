@@ -113,8 +113,39 @@ class Cache:
         """{book_id: value}（calibre Cache.get_id_map 口径，scan_service 标题索引用）。"""
         return self.all_field_for(field)
 
-    def all_field_names(self):
-        return list(self.field_metadata.keys())
+    def all_field_names(self, field):
+        """真值 Cache.all_field_names(field)：该分类下所有 item 名集合。
+
+        mybooks webdav 用它列 tags/authors 目录（dav_provider.py:621/669）；
+        旧实现是无参字段名列表，调用直接 TypeError（被外层 except 吞掉 →
+        目录恒空）。formats 用 data 表的 format 列。
+        """
+        field = str(field)
+        if field == "formats":
+            try:
+                rows = self._ch.sql("SELECT DISTINCT format FROM data")
+            except Exception:
+                return frozenset()
+            return frozenset(str(row[0]).upper() for row in rows if row[0])
+        table, _link = _category_tables(field, self.field_metadata)
+        if table is None:
+            return frozenset()
+        if field.startswith("#"):
+            fm = self.field_metadata.get(field) or {}
+            if fm.get("colnum") is None:
+                return frozenset()
+            col = "value"
+        elif field == "languages":
+            col = "lang_code"
+        elif field == "rating":
+            col = "rating"
+        else:
+            col = "name"
+        try:
+            rows = self._ch.sql("SELECT %s FROM %s" % (col, table))
+        except Exception:
+            return frozenset()
+        return frozenset(row[0] for row in rows if row[0] is not None)
 
     def last_modified(self):
         """真值：metadata.db mtime 的 UTC aware datetime（calibre utcfromtimestamp）。"""
@@ -131,10 +162,14 @@ class Cache:
         return self.legacy().format_abspath(book_id, str(fmt).upper(),
                                            index_is_id=index_is_id)
 
-    def get_metadata(self, book_id, index_is_id=True, get_cover=False, **kwargs):
+    def get_metadata(self, book_id, get_cover=False,
+                     get_user_categories=True, cover_as_data=False, **kwargs):
+        """真值签名：第二位置参是 get_cover（不是 index_is_id）。"""
         db = self.legacy()
-        return db.get_metadata(book_id, index_is_id=index_is_id,
-                               get_cover=get_cover, **kwargs)
+        return db.get_metadata(book_id, index_is_id=True,
+                               get_cover=get_cover,
+                               get_user_categories=get_user_categories,
+                               cover_as_data=cover_as_data, **kwargs)
 
     def legacy(self):
         from .legacy import LibraryDatabase
@@ -173,10 +208,10 @@ class Cache:
         except Exception:
             return None
         if category == "languages":
-            from .._shim.categories import lang_display
-
+            # 真值直接比 languages.lang_code（不经过显示名）；mybooks
+            # MetaBooks 调用前已把显示名转回代码。
             for item_id, item_val in rows:
-                if item_val is not None and lower(lang_display(item_val)) == target:
+                if item_val is not None and lower(str(item_val)) == target:
                     return item_id
             return None
         for item_id, item_val in rows:
@@ -242,7 +277,7 @@ class Cache:
                 changed.add(bid)
         return changed
 
-    # ---- 回收站（读/清除为文件级真值语义；恢复留 Phase 3） ----
+    # ---- 回收站（列表/清空为文件级真值语义；恢复走 server bridge） ----
 
     def list_trash_entries(self):
         return _list_trash(self._ch.library)
@@ -256,9 +291,14 @@ class Cache:
             shutil.rmtree(path)
 
     def move_book_from_trash(self, book_id):
-        raise NotImplementedError(
-            "shim 暂不支持回收站恢复（calibre backend restore_book 通道，"
-            "Phase 3 处理；彻底删除/列表可用）")
+        """回收站恢复（真值 Cache.move_book_from_trash）：服务器进程内执行。
+
+        stock HTTP 没有恢复端点；server 侧 bridge 插件注入的
+        /cdb/cmd/mybooks_restore_book 调 calibre 自己的
+        Cache.move_book_from_trash（重建书目行 + 文件移回 + 封面/注释恢复）。
+        """
+        ans = self._ch.restore_book(int(book_id))
+        return (ans or {}).get("book_id")
 
     # ---- 启动期行为（mybooks main.py add_meta_in_calibre 走 new_api） ----
 
@@ -278,7 +318,8 @@ class Cache:
 
         - series 字符串 "Series [1.5]" 同步拆写 index 字段（真值行为）；
         - title/authors 的目录改名由服务器完成（do_path_update 恒生效）；
-        - allow_case_change 端点不可传，服务器按 True 处理（记为已知差异）。
+        - allow_case_change=False 时先按现有 item 名做大小写规范化再写（服务器
+          端点无该参数，等价于真值「不改变已有 item 的大小写」语义）。
         返回受影响 book_id 集合。
         """
         meta = self.field_metadata.get(name)
@@ -299,21 +340,37 @@ class Cache:
                         changes[index_name] = sidx
                 else:
                     changes[name] = val
-                self._ch.set_book_fields(bid, changes)
+                self._ch.set_book_fields(bid, changes,
+                                         allow_case_change=allow_case_change)
                 changed.add(bid)
         return changed
 
     def remove_formats(self, formats_map, db_only=False):
-        """删格式（真值：db_only=False 时连同磁盘文件走服务器 remove_formats）。"""
-        if db_only:
-            raise NotImplementedError("shim remove_formats 暂不支持 db_only=True")
+        """删格式（真值 cache.py:2002：db_only=False 连磁盘文件一起删）。
+
+        - db_only=False：走服务器 set-fields 的 removed_formats（文件落盘删除）；
+        - db_only=True：server 侧 bridge 插件调 Cache.remove_formats(db_only=True)，
+          只删 DB 记录、保留格式文件；
+        - 返回值对齐真值：只含**实际从磁盘删除**的格式集合（db_only=True 时为空）。
+        """
         removed = {}
         with self._ch.write_lock:
             for bid, fmts in formats_map.items():
                 bid = int(bid)
-                fmts = [str(f).upper() for f in fmts]
-                self._ch.remove_formats(bid, fmts)
-                removed[bid] = set(fmts)
+                wanted = {str(f).upper() for f in fmts}
+                try:
+                    existing = {str(row[0]).upper() for row in self._ch.sql(
+                        "SELECT format FROM data WHERE book=?", (bid,))}
+                except Exception:
+                    existing = set(wanted)
+                actually = wanted & existing
+                if not actually:
+                    continue
+                if db_only:
+                    self._ch.remove_formats_db_only(bid, sorted(actually))
+                else:
+                    self._ch.remove_formats(bid, sorted(actually))
+                    removed[bid] = actually
         return removed
 
     def rename_items(self, field, item_id_to_new_name_map, change_index=True,

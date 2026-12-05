@@ -4,16 +4,30 @@ mybooks 的 Windows 原生桌面端（免 WSL、免单独安装 Calibre、跟随
 
 立项计划见工作区 `docs/windows-desktop-port-plan-20261005.md`。
 
+## 许可证
+
+本仓（shim / backend / Tauri 壳 / 打包脚本）以 **AGPL-3.0** 发布，全文见
+[LICENSE](LICENSE)。
+
+分发的第三方组件保持各自许可：calibre 7.6 为 **GPL-3.0**（未修改的独立程序，
+以 `calibre-server.exe`/`calibredb.exe` 等 CLI 方式调用）、FFmpeg 为
+**GPL-3.0-or-later**（独立进程，WMA→MP3）、上游 MyBooks 为 **BSD-2-Clause**
+（代码未修改，经上游 `--path-calibre` 挂载点加载 shim）。合规说明与来源见
+`installer/licenses/NOTICE.txt`；安装包内会带 GPL 全文与 calibre 源码地址。
+
 ## 架构（路线三：纯原生 Windows 后端）
 
 ```
-Tauri 壳
+Tauri 壳（tray/单实例/健康检查/首启向导）
   └─ backend（PyInstaller onedir，Python + requirements 全套 + shim/calibre）
        ├─ tornado（webserver/* 零修改；path-calibre → shim）
-       ├─ calibre-server.exe（常驻子进程，读 = HTTP ajax）
+       ├─ calibre-server.exe（常驻子进程，读 = HTTP ajax；bridge 用户插件 =
+       │   UTF-8 路径命名 + 回收站/永久删除/db_only/force_id/prefs 扩展命令）
        ├─ calibredb.exe / ebook-meta.exe / ebook-convert.exe（写 / 元数据 / 转换）
        └─ ffmpeg.exe
-捆绑：calibre portable + ffmpeg + VC 运行库
+捆绑：calibre portable 7.6 + ffmpeg + VC 运行库
+构建：GitHub Actions windows-latest（前端 build-spa → PyInstaller → Tauri →
+      Inno Setup）；本机只做 backend/Tauri 冒烟，见 .github/workflows/build-windows.yml
 ```
 
 核心思路：**上游代码零修改**。mybooks `webserver/main.py` 的 `init_calibre()`
@@ -74,8 +88,8 @@ wsl -d Ubuntu-24.04 -- bash -c 'MYBOOKS_CLONE="/mnt/c/.../mybooks源码/mybooks-
 - `subst X:` 把工作区目录映射成盘符并 `chdir X:\`——mybooks 测试硬编码 `/tmp`、`/data`。
 - `SHIM_CALIBRE_CONFIG_DIR` / `SHIM_CALIBRE_CACHE_DIR`：calibre 子进程配置/缓存必须
   可写，否则 calibre-server 在 `XMLConfig.commit` 无限重试、永不监听。
-- 测试口径 CONF（REQUIRE_LOGIN 等四项）与 `BookDownload` 的 Windows root 补丁：
-  见启动器注释（Phase 3 平台适配层应把 root 补丁固化）。
+- 测试口径 CONF（REQUIRE_LOGIN 等四项）与 `BookDownload` 的 Windows root 处理：
+  见启动器与 `shim/calibre/_shim/platform_win.py`（Phase 3 已固化为平台适配层）。
 
 ## Phase 2 写路径（2026-12-05 完成）
 
@@ -117,7 +131,244 @@ set / Metadata 包装），JSON 请求头即可被服务器接受（无需 msgpa
   只剩与 WSL 基线同源的失败（上游测试漂移/测试库 WAL 状态耦合；`tests/library/*.db-wal`
   会让旧行重放，启动器默认保留历史行为，`MYBOOKS_TEST_CLEAN_WAL=1` 可强制清）。
 
-遗留 Phase 3：回收站恢复 `move_book_from_trash`、`remove_formats(db_only)`、
-`delete_book(permanent)`、`create_book_entry(force_id)`、`metadata_to_opf` 完整 OPF、
-D 区插件元数据（cbz/djvu/uvz）、prefs sidecar 不影响服务器。
+遗留 Phase 3（2026-12-05 已处理大部分，见下节）：回收站恢复
+`move_book_from_trash`、`remove_formats(db_only)`、`delete_book(permanent)`、
+`create_book_entry(force_id)`、`metadata_to_opf` 完整 OPF、D 区插件元数据
+（cbz/djvu/uvz）、prefs sidecar 不影响服务器。
+
+## Phase 3 平台适配（2026-12-05）
+
+**平台适配层**：`shim/calibre/_shim/platform_win.py` 的 `install()`（启动器/后端
+入口在 import webserver 后调用一次，幂等）：
+- tornado `StaticFileHandler` 路径校验：mybooks 的 `BookDownload.initialize`
+  用 POSIX `root="/"`，而 `parse_url_path()` 返回书库真实绝对路径；tornado 6.6
+  的 `_check_in_root` 会按盘符判 403。适配层只对「调用方给出且确实存在的绝对
+  文件路径」放行（权限校验已由 BookDownload 完成）；兼容 tornado ≤6.5 的
+  classmethod 形态。
+- `os.getloadavg`（Windows 无此函数，perf_monitor 只捕获 OSError）→ 零值；
+  `os.getuid/geteuid` → 0；shim 根目录的 `pwd.py` 让 webdav 的顶层
+  `import pwd` 可导入（chown 失败只记 warning）。
+- calibre 子进程环境补 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`（CLI 输出
+  中文书名/作者不再按 cp936 乱码）。
+
+**inotify_simple（Windows）**：`shim/inotify_simple.py`，watchdog 后端
+（ReadDirectoryChangesW；`requirements-desktop.txt`）+ 无 watchdog 时的 0.2s
+轮询兜底。严格按「直接父目录 watch」投递事件、rename 用同一 cookie 配对、
+watch 自身删除投 DELETE_SELF——与内核 inotify 语义一致。16 项单测覆盖
+CREATE/CLOSE_WRITE/DELETE/子目录/rename/watch 删除/close/轮询后端。
+
+**监控导入 E2E**（`tests/test_e2e_monitor_import.py`，经
+`tools/run_mybooks_tests_win.py` 单跑）：真实 `MonitorService` → 放一本自造
+EPUB 到监控目录 → `ScanService` 自动 `import_book` → 书库可查到标题；约 20s，
+结束后清理书目录。注意该测试不能与 `test_main.py` 同进程连跑（共享全局 app/
+service 状态）。
+
+**D 区格式插件元数据**：`calibre.customize.ui.get_file_type_metadata` 不再返回
+空 Metadata——`channel.ensure_metadata_plugins()` 把上游 `calibre/plugins`
+构建出的 cbz/djvu/uvz zip 注册进 calibre 配置（复制到 `<config>/plugins/`，
+并写 `customize.py.json` 的 `plugins`——calibre 不扫描目录，只认这个配置），
+再走 ebook-meta 桥读内嵌元数据/封面。插件源查找顺序：
+`SHIM_CALIBRE_PLUGINS_DIR` → `sys.system_plugins_location`（mybooks 的
+`--path-system-plugins`）→ `<shim>/system-plugins`。无插件源时仍回空 Metadata，
+保留 mybooks 自己的文件名编目兜底。
+
+**OPF 导出**：`metadata_to_opf` 重写为完整 OPF 2.0 package（metadata +
+guide；application_id/uuid/book_producer 补默认值、creator file-as、
+series/rating/timestamp/title_sort/user_metadata、封面 guide reference），
+`/get/opf` 导出不再只有 metadata 片段。
+
+**Phase 2 review P0/P1 修复**（子代理对抗 review + 回归测试）：
+- **书库目录名带空格**：server 的 `library_id = basename.replace(' ','_')`
+  （`srv/library_broker.py`）。原实现用原始 basename → `/cdb/cmd/add` 404
+  （导入全挂）、`/ajax/search` 404 被吞成空集。现按该规则计算，复用外部
+  server 时以 `/ajax/library-info` 返回的实际 id 为准（value 是 basename）。
+- `allow_case_change=False`：服务器 set-fields 端点无此参数；shim 在写前按现有
+  item 名做大小写规范化（tags/authors/series/publisher/自定义 text·series·
+  enumeration），不再把共享 item 的大小写全局改掉。
+- `set_metadata` 作者清空 → `["Unknown"]`（原 `_("Unknown")` 未定义会 NameError）。
+- GIF/BMP/WebP 封面先经 Pillow 转 JPEG（服务器只收 jpeg/png；原实现整批
+  set-fields 400，连同批其它字段一起丢失）。
+- `create_book_entry` 判重改用 Unicode lower（SQLite lower 只折 ASCII，
+  西里尔/重音标题会漏判）；`remove_formats` 返回值只含实际删除的格式；
+  `string_to_authors` 支持 `&&` 字面量与 `and/with` 拆分；复用外部 server
+  退出后自愈重启并重试一次。
+- 新增回归：空格库导入+搜索、tags 大小写、空作者、GIF 封面、非 ASCII 判重、
+  OPF、插件元数据（共 61 passed / 1 skipped）。
+
+**API 面第二份 review P0/P1（子代理静态审查 + 真值实测，全部已修）**：
+- **`meta.set_metadata(stream, …)` 数据丢失**：旧实现把 file-like 写入临时文件后
+  删除，原文件零修改但返回成功；mybooks 的「保存元数据到文件」全是
+  `open(path,'rb+')`。现直接对真实路径跑 ebook-meta；BytesIO 等非磁盘流写入后
+  回写 buffer。`get_metadata` 也会恢复调用方 stream 位置。
+- **`get_udc().decode(str)`**：旧实现只接受 bytes，mybooks `utils.ascii_text`
+  走 fallback 把中文 `title_sort` 写成 `????`；现返回 ICU Any-Latin 转写
+  （与 `filenames.ascii_text` 同口径，`世界文学 → 'Shi Jie Wen Xue '`）。
+- **`get_item_id("languages", code)`**：旧实现拿显示名比较，`'zho'` 查不到、
+  `'Chinese'` 反而命中（真值相反）；语言分类页因此恒空。现直接比 `lang_code`。
+- **`Metadata.smart_update`**：补齐 cover_data 复制（autofill/扫描版插件封面之前
+  被丢弃）、replace=True 的 tags/identifiers/user_metadata 全量替换、非 replace
+  的 tags/user_metadata 大小写不敏感合并、comments 取更长、languages/series_index
+  规则；`Metadata` 默认 authors/author_sort 对齐真值 `['Unknown']`。
+- **`get_metadata`**：补文件名 `'Title - Author'` 兜底（无内嵌元数据时不再
+  title=Unknown）、`use_libprs_metadata` 时同名 `.opf` sidecar 优先。
+- **`set_metadata(ignore_errors=True)`**：改为逐字段写入、单字段失败继续（真值
+  protected_set_field 语义）；`force_changes` 批量路径仍非单事务（低优先遗留）。
+- **`Cache.all_field_names(field)`**：改为真值签名（tags/authors/formats 等集合），
+  WebDAV 标签/作者目录不再恒空；`Cache.get_metadata` 第二位置参恢复为
+  `get_cover`；`legacy.get_metadata(index_is_id=False)` 按当前 data 行序取 id。
+- **`can_set_metadata` 矩阵**对齐真值（epub/azw3/mobi/azw/pdf/fb2/rtf/odt/htmlz/
+  docx/pdb=True；txt/cbz/djvu/uvz=False）；D 区插件只读，不再给「可写」假入口。
+- 低风险真值：`fmt_sidx(None)='1'`、`authors_to_string` 转义 `&&`、
+  `comments_to_html` 空串/`<p class="description">`/转义、`as_utc(assume_utc=True)`、
+  `fromtimestamp(ctime, as_utc=True)`、`parse_date(default=None)`、`get_lang`。
+
+**验收（2026-12-05，第二份 review 后）**：shim `tests/` **97 passed / 1 skipped**
+（含 bridge 13 项、djvu 4 项、platform_win 8 项含 HTTP 安全回归）；E2E 监控导入
+1 passed（19.5s）；mybooks `test_calibre_fast.py` 25 passed；`test_main.py` 仍为
+16 failed/49 passed/1 skipped 且失败集与基线相同。
+
+**server 侧 bridge 插件（Phase 3.5：让「只对 mybooks 主进程生效」的设置落到
+calibre-server 子进程）**：`shim/calibre/_shim/server_plugin.py` 在 spawn server
+前被打成 `<calibre-config>/plugins/mybooks_bridge.zip`，并合并进
+`customize.py.json` 的 `plugins`（calibre 不扫描插件目录，只认这份配置）。
+calibre-server 导入 `calibre.customize.ui` 时会在模块级执行
+`initialize_plugins()`，因此插件代码真正跑在 **server 进程**里：
+
+- **书库路径/文件名命名**：patch `calibre.db.backend.DB.construct_path_name` /
+  `construct_file_name`。`BOOK_NAMES_FORMAT=utf8`（mybooks 默认）→ 保留 Unicode、
+  按 4 字节/字符预算截断（mybooks `utf8_construct_path_name` 口径；Windows
+  `PATH_LIMIT=40` 时文件名预算夹到 5，避免 mybooks 原公式在 Windows 上抛
+  `ValueError`）；其他值 → stock 命名 + 首字母顶层目录（mybooks
+  `bind_topdir_book_names` 语义）。模式由 mybooks 对
+  `cache.backend.construct_path_name` 的赋值经 shim DB 的 property setter 记录
+  到 Channel，spawn 时以 `MYBOOKS_BOOK_NAMES_FORMAT` 注入插件。
+- **补充 stock HTTP 没有的写命令**（注入 `calibre.db.cli.cmd_mybooks_*` 后经
+  `/cdb/cmd/{name}/0` 调用）：`mybooks_restore_book`（回收站恢复，calibre
+  自己的 `Cache.move_book_from_trash`）、`mybooks_remove_permanent`
+  （`remove_books(permanent=True)`）、`mybooks_remove_formats_db_only`
+  （只删 DB 记录、保留文件）、`mybooks_create_book_entry`（force_id）、
+  `mybooks_set_prefs`（server 进程内写 DBPrefs）、`mybooks_ping`（能力探测）。
+- **prefs 对 server 生效**：`config_calibre()` 写的 `expire_old_trash_after`
+  （7 天）在 server 未启动时直接写 metadata.db 的 `preferences` 表（calibre
+  DBPrefs 同款 JSON），server 启动后自然读到；server 已启动时走
+  `mybooks_set_prefs` 在进程内写 DBPrefs（内存缓存 + DB 同时更新）。sidecar
+  `.shim-prefs-overrides.json` 仅在两种写路径都失败时兜底。
+- **djvu 内嵌元数据**：`get_file_type_metadata(stream, 'djvu')` 不再走
+  ebook-meta（frozen calibre 没有 djvu_rs），改由 **backend 进程**的 djvu_rs
+  直读（`shim/calibre/_shim/djvu_meta.py`）：title/author/subject/publisher/
+  year/keywords/series/ISBN/language/identifier:* + 首页 JPEG 封面，字段映射
+  对齐 mybooks 自带 djvu_meta 插件；cbz/uvz 仍走纯 Python 插件 + ebook-meta。
+
+**Phase 3 已知遗留（bridge 后更新）**：
+- 运行期新增自定义列：calibre 的 `singleinstance('db')` 是用户级全局互斥体，
+  server 在跑时本地 calibredb 建列必失败（mybooks 只在启动早期建列，暂不阻塞）。
+- 复用「外部 calibre-server」时不会加载 bridge 插件（插件只写进本进程 spawn 的
+  server 配置）；生产默认自起 server，不受影响。
+- 低优先 review 项未做：`Metadata` 的 `tags/languages=None` → NULL_VALUES 归一
+  （mybooks 编辑流主要传 `[]`）、`rename_items` 标准字段（tags/authors/series；
+  mybooks 只用 `#folder`）、`set_metadata` 服务器端逐字段提交非原子（真值单事务）
+  与批量 set_field 的逐书 HTTP 往返、回收站条目 cover_path/孤儿过滤。
+- 主进程 UTF-8 mode：calibre 子进程已强制 UTF-8；后端主进程 Phase 4 用
+  `-X utf8` 启动（当前联调环境 locale 下无乱码）。
+
+## Phase 4 打包与壳（2026-12-05 起）
+
+**目标产物** = 单安装包（免 WSL、免单独装 calibre），安装后桌面快捷方式启动
+Tauri 壳 → 拉起 PyInstaller backend → WebView2 打开本机 webserver。
+
+### 目录
+
+```
+backend/            PyInstaller 入口（mybooks_backend.py + desktop_env.py）
+installer/          backend.spec / mybooks-desktop.iss / fetch_vendor.ps1 / licenses
+desktop/            Tauri 2 壳（Rust）+ 首启向导页（纯 HTML，无前端构建）
+tools/build_backend.py   构建 backend onedir + 生成 calibre 插件 zip
+tools/stage_release.py   组装 Inno 输入目录
+.github/workflows/build-windows.yml   CI 全流程出包
+```
+
+### backend 引导（backend/desktop_env.py）
+
+上游 Docker 布局（`/data/...`）与 Windows 单用户安装的差异全部在启动器里消化：
+
+- **数据目录**：`%LOCALAPPDATA%\MyBooks`（书库默认 `%USERPROFILE%\MyBooks Library`，
+  因为 calibre 在 Windows 硬性要求书库路径 < 75 字符），卸载不删。
+- **设置注入**：每次启动原子重写 `<data>/settings/manual.py`（`settings_path`/
+  `html_path`/`with_library`/`user_database`/`TOOL_ROOT`/`CACHE_DIR`/…）。
+  mybooks 的安装页/设置页会整份重写 `auto.py`，路径键放 `manual.py` 才不会被抹掉；
+  启动器还会在 import webserver 前把 `auto`/`manual` 按路径预装进 `sys.modules`，
+  避免系统里恰好存在的 `/data/books/settings`（Windows 上 `C:\data\...`）串配置。
+- **上游硬编码路径补丁**（`patch_upstream_paths`，import webserver 后、make_app 前）：
+  `resource_service.RESOURCES_DIR`、`cover_background.COVER_BACKGROUND_DIR`、
+  `TrashManager.UPLOAD_TRASH_PATH`、`admin.LOG_PATH`、`constants.PROFILE_LOG_PATH`、
+  `BaseTool.TOOL_DATA_ROOT`、`scan.SERVER_BROWSE_ROOT`（桌面单用户允许浏览用户主目录）、
+  `webmain.CUSTOM_COVER_IMAGE`。
+- **首次运行**：`ensure_library` 用 `calibredb --with-library <lib> list` 建空书库
+  （不依赖进程退出——建库后 calibredb 可能卡在 close）；`_db_ready` 缺 `readers`
+  表时以子进程 `--syncdb` 建表（与 Docker `server.py --syncdb` 同路径）。
+- **生命周期**：写 `<data>/backend.json`（pid/port/control_port/token），本地控制端口
+  提供 `/health` 与带 token 的 `/shutdown`；SIGTERM/SIGINT 走 IOLoop.stop；退出时
+  atexit 停 calibre-server 并删状态文件。上游 `main()` 在 IOLoop 退出后会 import
+  `flask.ext.sqlalchemy`（Docker 同样没装 flask）——启动器注入 no-op 模块 +
+  `Application.import_name`，保证优雅退出码 0。
+- **静态根安全**（Phase 3 review P0）：`platform_win.install()` 只包装
+  `BookDownload.initialize`，每次请求把 `self.root` 设为当前书库目录；**不再**
+  全局 patch `StaticFileHandler`（旧实现可被 SPA catch-all 的 `/C%3A/...` 读取任意
+  文件，已加真实 HTTP 回归测试）。
+
+### 构建与打包
+
+```powershell
+# backend（本机冒烟用；正式产物走 CI）
+..\_spike-lib\venv-win\Scripts\python.exe tools\build_backend.py --mybooks ..\mybooks源码\mybooks-latest
+.\dist\mybooks-backend\mybooks-backend.exe --print-layout
+
+# 壳（需要 MSVC Build Tools；本机未装时交给 CI）
+cd desktop\src-tauri; cargo check; tauri build --no-bundle
+
+# 组装 + Inno（CI）
+powershell -File installer\fetch_vendor.ps1 -Stage dist\vendor
+python tools\stage_release.py --shell desktop\src-tauri\target\release\mybooks-desktop.exe
+ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-desktop.iss
+```
+
+- **PyInstaller**（`installer/backend.spec`）：`shim/` 作为**数据目录**（不是 PYZ，
+  bridge 插件要按磁盘路径读 `server_plugin.py`）；`webserver` 代码进 PYZ、i18n/
+  resources/toolbox 数据走 `collect_data_files`；`app/dist` 与 `system-plugins`
+  一起落 `_internal`；`excludes=calibre/inotify_simple/pwd`（运行时由 shim 提供）；
+  pyzbar 的 DLL 用 `collect_dynamic_libs` 显式收集。产物约 260 MB。
+- **Tauri 壳**（`desktop/`）：单实例（第二次启动唤起窗口）、托盘（打开/浏览器打开/
+  重启服务/退出）、关闭窗口=收进托盘、5s 健康检查（失败 2 次自动重启 backend；
+  mybooks 安装页完成后的 `os._exit(0)` 也靠它拉起）、首启向导写
+  `%APPDATA%\top.mybooks.desktop\desktop.json`、开机自启用官方 autostart 插件。
+  backend 拿 `MYBOOKS_PARENT_PID`，每 3s 探活壳进程——壳崩溃后端与 calibre-server
+  一起退出，不留孤儿。窗口在 setup 里显式创建（`MYBOOKS_WEBVIEW_DATA_DIR` 可改
+  WebView2 用户数据目录，便于受限环境/测试）。
+- **安装器**（`installer/mybooks-desktop.iss`）：`{localappdata}\Programs\MyBooks`，
+  最低权限安装；卸载先 taskkill 壳/backend/calibre-server；数据目录不动。
+- **第三方**（`installer/fetch_vendor.ps1`）：calibre portable 7.6.0 静默解包
+  （真实 URL/版本）、ffmpeg essentials、GPL-3.0 全文与来源说明；calibre 以**未修改的
+  独立程序**分发（GPL-3 合规见 `installer/licenses/NOTICE.txt`）。
+
+### CI（GitHub Actions，安装包只在这里编译）
+
+`.github/workflows/build-windows.yml`（`workflow_dispatch` 或 `v*` tag）：
+checkout 上游 mybooks ref → Python 3.13 + mybooks requirements + requirements-desktop →
+Node 18 `npm ci && npm run build-spa` → `tools/build_backend.py` → Rust + `tauri build
+--no-bundle` → `fetch_vendor.ps1` → **`pytest tests`（`SHIM_CALIBRE_BIN` 指向刚解包的
+calibre 7.6，跑完整 shim 矩阵，含 bridge/写 round-trip）** → `stage_release.py` →
+`choco install innosetup` → ISCC → 上传 artifact。缓存 pip/npm/cargo，避免重复解析依赖。
+
+### Phase 4 已知遗留
+
+- 本机没有 MSVC Build Tools / Inno Setup：Tauri 壳已用 MinGW GNU target
+  `cargo check/build` 通过并实测拉起 frozen backend（本机 `%LOCALAPPDATA%` 不可写，
+  用 `MYBOOKS_WEBVIEW_DATA_DIR` 把 WebView2 用户数据改到可写目录）；安装器仍需 CI
+  （windows-latest + MSVC + choco innosetup）首次跑通。
+- CI 首次可能踩的上游点：Nuxt2 `npm run build-spa` 的 eslint/Node 版本、calibre
+  portable `/S` 解包路径、Inno `ChineseSimplified.isl` 是否随包。均为一次性适配。
+- WebView2 依赖：安装器按 Win10 19041+ 设计（系统自带 Edge WebView2）；更老系统
+  需要额外 bootstrapper（Tauri 配置已留 `webviewInstallMode`，Inno 侧尚未接）。
+- 自动更新（Tauri updater）未接；Phase 5 与 Release 一起做。
+- 首启向导目前是文本框路径输入（无目录选择器，避免额外插件依赖）。
 

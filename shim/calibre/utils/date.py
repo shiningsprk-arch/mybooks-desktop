@@ -23,13 +23,12 @@ def now(now_for=None):
     return datetime.datetime.now(LOCAL)
 
 
-def fromtimestamp(ts, tz=UTC):
-    if tz is None:
-        tz = UTC
-    return datetime.datetime.fromtimestamp(ts, tz=tz)
+def fromtimestamp(ctime, as_utc=True):
+    """真值签名 (ctime, as_utc=True)：按 UTC/本地时区返回 aware datetime。"""
+    return datetime.datetime.fromtimestamp(ctime, tz=UTC if as_utc else LOCAL)
 
 
-def as_utc(x, assume_utc=False, as_utc=True):
+def as_utc(x, assume_utc=True, as_utc=True):
     """兼容真 calibre 签名：naive 按 assume_utc 解释，输出统一 aware。"""
     if x is None:
         return None
@@ -73,7 +72,7 @@ def format_date(x, template=None):
 UNDEFINED_DATE = datetime.datetime(101, 1, 1, tzinfo=UTC)
 
 
-def parse_date(s, assume_utc=False, as_utc=True, default=UNDEFINED_DATE):
+def parse_date(s, assume_utc=False, as_utc=True, default=None):
     import re
 
     if not s:

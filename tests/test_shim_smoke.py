@@ -95,3 +95,31 @@ def test_books_with_same_title(db):
     mi = db.get_metadata(1, index_is_id=True)
     same = db.books_with_same_title(mi)
     assert 1 in same
+
+
+def test_all_field_names(db):
+    api = db.new_api
+    tags = api.all_field_names("tags")
+    assert isinstance(tags, frozenset) and tags
+    authors = api.all_field_names("authors")
+    assert isinstance(authors, frozenset) and authors
+    assert "EPUB" in api.all_field_names("formats")
+
+
+def test_get_item_id_languages_uses_code(db):
+    rows = db.channel.sql("SELECT id, lang_code FROM languages")
+    if not rows:
+        pytest.skip("夹具库无 languages")
+    item_id, code = rows[0]
+    assert db.new_api.get_item_id("languages", code) == item_id
+    # 显示名（Chinese）真值不匹配
+    assert db.new_api.get_item_id("languages", "Chinese") is None
+
+
+def test_index_and_cache_get_metadata_signature(db):
+    rows = db.get_data_as_dict()
+    first_id = rows[0]["id"]
+    mi = db.get_metadata(0, index_is_id=False)
+    assert mi.id == first_id
+    # Cache.get_metadata 第二位置参是 get_cover（真值签名）
+    assert db.new_api.get_metadata(1, False).id == 1

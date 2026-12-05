@@ -67,6 +67,7 @@ os.environ.setdefault("SHIM_CALIBRE_CONFIG_DIR", "X:\\data\\calibre-config")
 os.environ.setdefault("SHIM_CALIBRE_CACHE_DIR", "X:\\data\\calibre-cache")
 os.environ["TEMP"] = os.environ["TMP"] = os.environ["TMPDIR"] = "X:\\tmp"
 os.environ["PYTHONUNBUFFERED"] = "1"
+os.environ["MYBOOKS_WIN_LAUNCHER"] = "1"
 
 from tornado.options import options  # noqa: E402
 import webserver.main  # noqa: E402,F401  （定义 options + CONF + 全局）
@@ -85,20 +86,11 @@ webserver.main.CONF["ALLOW_GUEST_READ"] = False
 webserver.main.CONF["ALLOW_REGISTER"] = True
 webserver.main.CONF["ENABLE_AUTO_NEW_USER_APPROVAL"] = True
 
-# Windows 平台适配：BookDownload.initialize 把 root 设为 POSIX 的 "/"，而 tornado
-# validate_absolute_path 在 Windows 上会拒绝 "C:\..." 盘符路径（403）。改为库根。
-# （Phase 3 平台适配层应把此补丁固化进桌面端启动器。）
-from webserver.handlers import book as _book_mod  # noqa: E402
+# Windows 平台适配层（Phase 3）：tornado 静态文件真实绝对路径放行（BookDownload
+# 的 root="/"）、os.getloadavg/getuid 补齐。生产桌面端启动器同样调用该层。
+from calibre._shim.platform_win import install as _install_platform  # noqa: E402
 
-_orig_download_init = _book_mod.BookDownload.initialize
-
-
-def _win_download_init(self):
-    _orig_download_init(self)
-    self.root = self.calibre_db.backend.library_path
-
-
-_book_mod.BookDownload.initialize = _win_download_init
+_install_platform()
 
 # 上游 test_main.py 的 TestWithUserLogin.tearDownClass 误用 start() 代替 stop()，
 # 多类连跑时下一个 setUpClass 会 RuntimeError("Patch is already started")。

@@ -86,19 +86,39 @@ def _read_cover(stream_path):
 
 
 def get_metadata(stream, stream_type="", use_libmspack=True,
-                 use_libprs_metadata=True, **kwargs):
-    """返回 Metadata；stream 支持路径或 file-like（落临时文件走 CLI）。"""
+                 use_libprs_metadata=True, _source_name=None, **kwargs):
+    """返回 Metadata；stream 支持路径或 file-like（落临时文件走 CLI）。
+
+    真值补齐：file-like 保留调用方文件位置；元数据缺失时用文件名
+    （'Title - Author' 约定）兜底；friend 的 .opf sidecar 在
+    use_libprs_metadata=True 时优先。
+    """
     if hasattr(stream, "read"):
-        fd, path = tempfile.mkstemp(suffix="." + (stream_type or "bin").lstrip("."))
+        source_name = _source_name or getattr(stream, "name", None)
+        try:
+            pos = stream.tell()
+        except Exception:
+            pos = None
+        fd, path = tempfile.mkstemp(
+            suffix="." + (stream_type or "bin").lstrip("."))
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(stream.read())
-            return get_metadata(path, stream_type)
+            return get_metadata(path, stream_type,
+                                use_libmspack=use_libmspack,
+                                use_libprs_metadata=use_libprs_metadata,
+                                _source_name=source_name)
         finally:
+            if pos is not None:
+                try:
+                    stream.seek(pos)
+                except Exception:
+                    pass
             try:
                 os.remove(path)
             except OSError:
                 pass
+    source_name = _source_name or (stream if isinstance(stream, str) else None)
     rc, out, err = _run_ebook_meta([stream])
     if rc != 0:
         raise ValueError("ebook-meta failed: %s" % err[:300])
@@ -161,17 +181,80 @@ def get_metadata(stream, stream_type="", use_libmspack=True,
     cover = _read_cover(stream)
     if cover:
         mi.cover_data = ("jpeg", cover)
+
+    # 文件名兜底：ebook-meta 对无内嵌元数据的文件会用文件名当标题
+    stem = None
+    if source_name:
+        stem = os.path.splitext(os.path.basename(str(source_name)))[0]
+    if stem and (not mi.title or mi.title == "Unknown" or mi.title == stem):
+        title, author = _title_author_from_filename(stem)
+        if title:
+            mi.title = title
+        if author and (not mi.authors or mi.authors == ["Unknown"]):
+            mi.authors = [author]
+    if not mi.authors:
+        mi.authors = ["Unknown"]
+    if not mi.author_sort:
+        mi.author_sort = "Unknown"
+
+    # calibre 导出的同名 OPF sidecar（use_libprs_metadata 时优先）
+    if use_libprs_metadata and isinstance(stream, str):
+        ext = os.path.splitext(stream)[1].lower()
+        opf_path = os.path.splitext(stream)[0] + ".opf"
+        if ext != ".opf" and os.path.isfile(opf_path):
+            try:
+                opf_mi = get_metadata(opf_path, "opf",
+                                      use_libprs_metadata=False)
+                opf_mi.smart_update(mi)
+                mi = opf_mi
+            except Exception:
+                pass
     return mi
 
 
+def _title_author_from_filename(stem):
+    """'Title - Author' → (title, author)；无分隔符时整串作标题。"""
+    stem = str(stem or "").strip()
+    if not stem:
+        return None, None
+    if " - " in stem:
+        title, author = stem.rsplit(" - ", 1)
+        return title.strip() or None, author.strip() or None
+    return stem, None
+
+
 def set_metadata(stream, mi, stream_type=None):
-    """写元数据；stream 为路径（file-like 先落临时文件）。"""
+    """写元数据；file-like 若有真实路径（rb+ 打开）直接原地写回。
+
+    真 calibre 的 mybooks 调用全部是 `open(path, 'rb+')`；旧实现把内容写进
+    临时文件后删除，原文件零修改但返回成功（静默丢元数据）。非磁盘流
+    （BytesIO）改为临时文件写入后回写调用方 buffer。
+    """
     if hasattr(stream, "read"):
-        fd, path = tempfile.mkstemp(suffix="." + (stream_type or "bin").lstrip("."))
+        name = getattr(stream, "name", None)
+        writable = (hasattr(stream, "write")
+                    and not getattr(stream, "closed", True))
+        if isinstance(name, str) and os.path.isfile(name) and writable:
+            return set_metadata(name, mi, stream_type)
+        fd, path = tempfile.mkstemp(
+            suffix="." + (stream_type or "bin").lstrip("."))
         try:
+            try:
+                stream.seek(0)
+            except Exception:
+                pass
             with os.fdopen(fd, "wb") as f:
                 f.write(stream.read())
-            return set_metadata(path, mi, stream_type)
+            result = set_metadata(path, mi, stream_type)
+            if not writable:
+                raise ValueError(
+                    "set_metadata 需要一个可写文件流（mybooks 用 rb+）")
+            with open(path, "rb") as f:
+                data = f.read()
+            stream.seek(0)
+            stream.write(data)
+            stream.truncate()
+            return result
         finally:
             try:
                 os.remove(path)

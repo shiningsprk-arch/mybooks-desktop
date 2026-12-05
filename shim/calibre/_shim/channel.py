@@ -14,11 +14,14 @@
 import atexit
 import base64
 import datetime
+import hashlib
+import io
 import json
 import os
 import pathlib
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -136,7 +139,206 @@ def _calibre_child_env():
         else:
             raise RuntimeError(
                 "calibre 临时目录不可写（%s），配置目录回退也失败" % tmp)
+    # Phase 3：UTF-8 口径。calibre CLI 输出含中文书名/作者时按控制台代码页
+    # （cp936 等）会乱码或 UnicodeEncodeError；统一让子进程走 UTF-8。
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
+
+
+_PLUGIN_LOCK = threading.Lock()
+# 串行化所有 Channel 的 server 启动：冲突重试会去停别的 Channel（各取自己的
+# _lock），两个 Channel 并发启动会形成 ABBA 死锁（Phase 3 review P1 #12）。
+_START_LOCK = threading.RLock()
+# 本进程 spawn 且仍存活的 calibre-server pid：孤儿回收绝不能杀自己人。
+_LIVE_SERVER_PIDS = set()
+_LIVE_SERVER_LOCK = threading.Lock()
+_PLUGIN_INSTALLED = {}
+_BRIDGE_STEM = "mybooks_bridge"
+_BRIDGE_INSTALLED = {}
+
+
+def metadata_plugin_dirs():
+    """候选的 mybooks calibre 插件目录（按优先级，去重）。"""
+    dirs = []
+    env_dir = os.environ.get("SHIM_CALIBRE_PLUGINS_DIR")
+    if env_dir:
+        dirs.append(env_dir)
+    sys_dir = getattr(sys, "system_plugins_location", None)
+    if sys_dir:
+        dirs.append(sys_dir)
+    # shim 包旁挂的 system-plugins（打包时与 shim 一起落位）
+    shim_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    dirs.append(os.path.join(shim_root, "system-plugins"))
+    seen, out = set(), []
+    for d in dirs:
+        try:
+            key = os.path.normcase(os.path.abspath(d))
+        except (OSError, TypeError):
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def _same_file(src, dest):
+    try:
+        a, b = os.stat(src), os.stat(dest)
+    except OSError:
+        return False
+    return a.st_size == b.st_size and a.st_mtime_ns == b.st_mtime_ns
+
+
+def _merge_plugin_config(cfg, registered):
+    """把 {stem: zip 绝对路径} 合并进 `<config>/customize.py.json` 的 plugins。
+
+    calibre 只认这份配置（不扫描 plugins 目录）。返回 True=已落盘（含无需改动）。
+    """
+    cfg_path = os.path.join(cfg, "customize.py.json")
+    exists = os.path.exists(cfg_path)
+    data = {}
+    if exists:
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            # 文件存在但读不到/损坏（被 calibre 占用、写了一半）：**不能**当作
+            # 空配置重写，否则会抹掉其它已注册插件。直接放弃本次注册。
+            return False
+        if not isinstance(data, dict):
+            return False
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+    changed = False
+    for stem, path in registered.items():
+        if plugins.get(stem) != path:
+            plugins[stem] = path
+            changed = True
+    if not (changed or not exists):
+        return True
+    data["plugins"] = plugins
+    tmp = cfg_path + ".shim-tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, cfg_path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def ensure_metadata_plugins():
+    """把 mybooks 自带的 cbz/djvu/uvz 元数据插件注册到 calibre 配置。
+
+    calibre 的用户插件来自 Config('customize')['plugins']（文件
+    `<config>/customize.py.json`），而不是扫描 plugins 目录；插件 zip 按
+    `<stem>.zip` 落 `<config>/plugins/`，配置里 key 用 stem 即可（实测 7.6/9.6
+    都由 key 定位 zip 路径）。幂等：内容未变不重写；返回已注册的插件名列表
+    （空列表 = 没有插件源，调用方应退回空 Metadata 而不是拿 ebook-meta 的
+    文件名兜底元数据覆盖 mybooks 自己的文件名编目）。
+    """
+    dirs = metadata_plugin_dirs()
+    zips = []
+    seen = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            if not name.lower().endswith(".zip"):
+                continue
+            path = os.path.abspath(os.path.join(d, name))
+            if path not in seen:
+                seen.add(path)
+                zips.append(path)
+    if not zips:
+        return []
+
+    env = _calibre_child_env()
+    cfg = env["CALIBRE_CONFIG_DIRECTORY"]
+    key = (os.path.normcase(cfg), tuple(sorted(seen)))
+    with _PLUGIN_LOCK:
+        if key in _PLUGIN_INSTALLED:
+            return list(_PLUGIN_INSTALLED[key])
+
+        plugin_dir = os.path.join(cfg, "plugins")
+        os.makedirs(plugin_dir, exist_ok=True)
+        registered = {}
+        for src in zips:
+            stem = os.path.splitext(os.path.basename(src))[0]
+            dest = os.path.join(plugin_dir, stem + ".zip")
+            if not _same_file(src, dest):
+                try:
+                    import shutil
+
+                    shutil.copy2(src, dest)
+                except OSError:
+                    continue
+            registered[stem] = os.path.abspath(dest)
+
+        if not _merge_plugin_config(cfg, registered):
+            # 写不进配置时插件不会被 calibre 加载，按失败处理
+            registered = {}
+        _PLUGIN_INSTALLED[key] = list(registered)
+        return list(registered)
+
+
+def ensure_bridge_plugin():
+    """构建并注册 server 侧 bridge 插件（UTF-8 路径命名 + 额外 /cdb 命令）。
+
+    calibre-server 启动时加载 `<config>/customize.py.json` 的 plugins；bridge
+    必须在 spawn 之前写好。幂等：源码内容（sha256）未变时直接复用缓存。
+    返回插件 zip 绝对路径；构建/注册失败返回 None（调用方照常启动 server，
+    stock 能力仍可用，只是 UTF-8 命名与恢复/永久删除等命令不可用）。
+    """
+    env = _calibre_child_env()
+    cfg = env["CALIBRE_CONFIG_DIRECTORY"]
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "server_plugin.py")
+    try:
+        with open(src, "rb") as f:
+            code = f.read()
+    except OSError:
+        return None
+    digest = hashlib.sha256(code).hexdigest()
+    key = (os.path.normcase(cfg), digest)
+    with _PLUGIN_LOCK:
+        if key in _BRIDGE_INSTALLED:
+            return _BRIDGE_INSTALLED[key]
+
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__init__.py", code)
+            zf.writestr("plugin-import-name-%s.txt" % _BRIDGE_STEM, _BRIDGE_STEM)
+        payload = buf.getvalue()
+
+        plugin_dir = os.path.join(cfg, "plugins")
+        os.makedirs(plugin_dir, exist_ok=True)
+        dest = os.path.join(plugin_dir, _BRIDGE_STEM + ".zip")
+        try:
+            try:
+                with open(dest, "rb") as f:
+                    same = f.read() == payload
+            except OSError:
+                same = False
+            if not same:
+                tmp = dest + ".shim-tmp"
+                with open(tmp, "wb") as f:
+                    f.write(payload)
+                os.replace(tmp, dest)
+        except OSError:
+            return None
+        if not _merge_plugin_config(cfg, {_BRIDGE_STEM: os.path.abspath(dest)}):
+            return None
+        _BRIDGE_INSTALLED[key] = os.path.abspath(dest)
+        return _BRIDGE_INSTALLED[key]
 
 
 class ChannelError(RuntimeError):
@@ -148,7 +350,12 @@ class Channel:
 
     def __init__(self, library_path, calibre_bin=None, port=0):
         self.library = os.path.abspath(library_path)
-        self.lib_name = os.path.basename(self.library)
+        # calibre-server 的 library_id = basename.replace(' ', '_')
+        # （srv/library_broker.py:66 library_id_from_path）；带空格的书库目录
+        # （如 calibre 默认 "Calibre Library"）若用原始 basename 会 404：
+        # /cdb/cmd/add（strict_library_id）失败 → 导入全挂，/ajax/search 吞 404
+        # → 搜索静默空。复用外部 server 时以 /ajax/library-info 的实际 id 为准。
+        self.lib_name = os.path.basename(self.library).replace(" ", "_")
         self.calibre_bin = find_calibre_bin(calibre_bin)
         # port=0：启动时自动挑空闲端口（生产默认；测试/对拍可用 SHIM_SERVER_PORT 钉死）
         env_port = os.environ.get("SHIM_SERVER_PORT", "")
@@ -162,6 +369,26 @@ class Channel:
         # 执行，服务器 Cache 自身保持一致；write_seq 供读缓存感知外部写。
         self.write_lock = threading.RLock()
         self.write_seq = 0
+        self._custom_cols = None
+        # 外部 calibre-server（端口复用）是否加载了 bridge 插件；None=未探测。
+        # 复用 stock server 时恢复/永久删除/prefs 等 bridge 命令不可用，必须
+        # 明确报错而不是发 404 后静默降级（Phase 3 review P1 #7）。
+        self.bridge_available = None
+        # 本进程 spawn 的 calibre-server pid 落盘：崩溃/被杀后 atexit 不执行，
+        # 下次启动靠它回收孤儿进程（--enable-local-write 是全局单实例，孤儿会
+        # 让新 server 永远起不来；Phase 3 review P1 #4）。pid 文件名按书库哈希
+        # 区分：同一父目录下的多个测试库不能互相覆盖/误杀。
+        import hashlib
+
+        tag = hashlib.sha1(
+            os.path.normcase(self.library).encode("utf-8")).hexdigest()[:10]
+        self._server_pid_path = os.path.join(
+            os.path.dirname(self.library), ".shim-logs",
+            "calibre-server-%s.pid" % tag)
+        # mybooks main.py 的 bind_utf8_book_names/bind_topdir_book_names 会赋值
+        # shim DB 实例的 construct_path_name；DB 的 property setter 把模式记到
+        # 这里，spawn server 时以 MYBOOKS_BOOK_NAMES_FORMAT 注入 bridge 插件。
+        self.book_names_format = "utf8"
         # 本地回环不走系统代理（企业代理/VPN 环境下 urllib 默认可能挂起）
         self._http_opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}))
@@ -183,9 +410,16 @@ class Channel:
     # ---------- calibre-server（读） ----------
 
     def start_server(self, timeout=90):
+        with _START_LOCK:
+            return self._start_server(timeout)
+
+    def _start_server(self, timeout=90):
         with self._lock:
             if self._proc and self._proc.poll() is None:
                 return
+            # 上次进程异常退出可能留下 calibre-server 孤儿（全局单实例互斥体），
+            # 先按 pid 文件回收，否则新 server 会永远等不到监听。
+            self._kill_stale_server()
             if not self.port:
                 self.port = int(os.environ.get("SHIM_SERVER_PORT") or 0) or self._pick_port()
             self.base_url = "http://127.0.0.1:%d" % self.port
@@ -195,21 +429,37 @@ class Channel:
                 if st == 200:
                     info = json.loads(data.decode("utf-8", "replace") or "{}")
                     lm = info.get("library_map") or {}
+                    base = os.path.basename(self.library)
                     mine = None
                     for name, path in lm.items():
+                        # library_map 的 value 是 basename（不是完整路径）；
+                        # 兼容个别版本返回路径的形态。
+                        value = str(path or "")
                         try:
-                            same = os.path.normcase(os.path.abspath(path)) == \
-                                os.path.normcase(self.library)
+                            if os.path.dirname(value):
+                                same = os.path.normcase(os.path.abspath(value)) == \
+                                    os.path.normcase(self.library)
+                            else:
+                                same = os.path.normcase(value) == \
+                                    os.path.normcase(base)
                         except Exception:
                             same = False
-                        if same or name == self.lib_name:
+                        if (same or str(name).lower() == self.lib_name.lower()
+                                or str(name).lower() == base.lower().replace(" ", "_")):
                             mine = name
                             break
-                    if mine is not None:
+                    if mine is not None and self._same_library(mine):
+                        self.lib_name = mine
                         self._proc = None
                         self._external = True
+                        self.bridge_available = self._probe_bridge()
+                        if not self.bridge_available:
+                            sys.stderr.write(
+                                "[shim] 复用的外部 calibre-server 未加载 mybooks "
+                                "bridge 插件：书库命名保持 stock，回收站恢复/"
+                                "永久删除/prefs 写入不可用\n")
                         return
-                    # 端口被其它书库占用：钉死端口则报错，否则换端口重试
+                    # 端口被其它书库/不同库占用：钉死端口则报错，否则换端口重试
                     if os.environ.get("SHIM_SERVER_PORT"):
                         raise ChannelError(
                             "端口 %d 上已有其它书库的 calibre-server（%r），"
@@ -221,6 +471,12 @@ class Channel:
             except Exception:
                 pass
             self._external = False
+            # server 侧 bridge 插件（路径命名 + /cdb 命令）必须在 spawn 前注册
+            bridge_path = ensure_bridge_plugin()
+            if not bridge_path:
+                sys.stderr.write(
+                    "[shim] bridge 插件注册失败（customize.py.json 不可写？）："
+                    "UTF-8 命名与回收站恢复/永久删除等命令不可用\n")
             exe = os.path.join(self.calibre_bin, "calibre-server.exe")
             if not os.path.exists(exe):
                 exe = "calibre-server"
@@ -237,15 +493,22 @@ class Channel:
                  % (time.strftime("%Y-%m-%d %H:%M:%S"), self.port,
                     self.library)).encode("utf-8"))
             self._log_handle.flush()
+            child_env = _calibre_child_env()
+            child_env["MYBOOKS_BOOK_NAMES_FORMAT"] = self.book_names_format
             self._proc = subprocess.Popen(
                 args, stdout=self._log_handle, stderr=self._log_handle,
-                stdin=subprocess.DEVNULL, env=_calibre_child_env(),
+                stdin=subprocess.DEVNULL, env=child_env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            self._write_server_pid(self._proc.pid)
+            self.bridge_available = bool(bridge_path)
             ready = self._wait_ready(timeout)
             if not ready:
                 proc = self._proc
+                failed_pid = proc.pid if proc is not None else None
                 self._proc = None
+                self._remove_server_pid(failed_pid)
+                self.bridge_available = None
                 tail = self._log_tail(log_path)
                 handle = getattr(self, "_log_handle", None)
                 if handle is not None:
@@ -299,8 +562,130 @@ class Channel:
             time.sleep(0.25)
         return False
 
+    # ---------- 端口复用确认 / 孤儿回收 / bridge 能力 ----------
+
+    def _same_library(self, lib_name):
+        """二次确认端口上的 server 真的是这个库。
+
+        `library_map` 只有 basename，`D:\\a\\library` 与 `C:\\b\\library` 无法
+        区分；用「书数 + 首书标题」与本地 metadata.db 对齐（空库只比书数为 0）。
+        """
+        try:
+            ours = self.sql("SELECT COUNT(*) FROM books")[0][0]
+        except (sqlite3.Error, IndexError, TypeError):
+            ours = None
+        try:
+            st, data = self.http_raw(
+                "/ajax/search?library_id=%s&query=&num=1" % _urlquote(lib_name),
+                timeout=5)
+            if st != 200:
+                return False
+            info = json.loads(data.decode("utf-8", "replace") or "{}")
+            total = info.get("total_num")
+            ids = info.get("book_ids") or []
+        except Exception:
+            return False
+        if ours is not None and total is not None:
+            try:
+                if int(total) != int(ours):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        if ours and ids:
+            try:
+                st, data = self.http_raw(
+                    "/ajax/book/%d?library_id=%s"
+                    % (int(ids[0]), _urlquote(lib_name)), timeout=5)
+                if st != 200:
+                    return False
+                book = json.loads(data.decode("utf-8", "replace") or "{}")
+                title = book.get("title")
+                if isinstance(title, dict):
+                    title = title.get("title") or title.get("title_sort")
+                row = self.sql("SELECT title FROM books WHERE id=?",
+                               (int(ids[0]),))
+                return bool(row) and str(row[0][0]) == str(title)
+            except Exception:
+                return False
+        return True
+
+    def _probe_bridge(self):
+        try:
+            ans = self.cdb_cmd("mybooks_ping", [], timeout=10)
+            return bool(isinstance(ans, dict) and ans.get("bridge_version"))
+        except Exception:
+            return False
+
+    def _write_server_pid(self, pid):
+        with _LIVE_SERVER_LOCK:
+            _LIVE_SERVER_PIDS.add(int(pid))
+        try:
+            os.makedirs(os.path.dirname(self._server_pid_path), exist_ok=True)
+            with open(self._server_pid_path, "w", encoding="ascii") as f:
+                f.write(str(int(pid)))
+        except OSError:
+            pass
+
+    def _remove_server_pid(self, pid=None):
+        if pid is not None:
+            with _LIVE_SERVER_LOCK:
+                _LIVE_SERVER_PIDS.discard(int(pid))
+        try:
+            os.remove(self._server_pid_path)
+        except OSError:
+            pass
+
+    def _kill_stale_server(self):
+        """回收上个子进程遗留的 calibre-server（按 pid 文件 + 进程名双重校验）。"""
+        pid = None
+        try:
+            with open(self._server_pid_path, "r", encoding="ascii") as f:
+                pid = int((f.read() or "").strip())
+        except (OSError, ValueError):
+            self._remove_server_pid()
+            return False
+        if pid <= 0 or pid == os.getpid():
+            self._remove_server_pid()
+            return False
+        with _LIVE_SERVER_LOCK:
+            if pid in _LIVE_SERVER_PIDS:
+                return False  # 本进程自己 spawn 的，绝不能杀
+        if self._proc is not None and self._proc.pid == pid:
+            return False
+        on_windows = os.name == "nt"
+        try:
+            if on_windows:
+                out = subprocess.run(
+                    ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                    capture_output=True, timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if b"calibre-server" not in (out.stdout or b"").lower():
+                    self._remove_server_pid()
+                    return False
+            else:
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    if b"calibre-server" not in f.read():
+                        self._remove_server_pid()
+                        return False
+        except Exception:
+            self._remove_server_pid()
+            return False
+        try:
+            if on_windows:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, timeout=20,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                os.kill(pid, 15)
+            time.sleep(1.0)
+        except Exception:
+            pass
+        self._remove_server_pid()
+        return True
+
     def stop_server(self):
         with self._lock:
+            pid = self._proc.pid if self._proc is not None else None
             if self._proc and self._proc.poll() is None:
                 self._proc.terminate()
                 try:
@@ -309,6 +694,8 @@ class Channel:
                     self._proc.kill()
             self._proc = None
             self._external = False
+            self.bridge_available = None
+            self._remove_server_pid(pid)
             handle = getattr(self, "_log_handle", None)
             if handle is not None:
                 try:
@@ -396,6 +783,7 @@ class Channel:
             exe = "calibredb"
         args = [exe, "--library-path", self.library, "add_custom_column",
                 label, name, datatype] + (["--is-multiple"] if is_multiple else [])
+        self._custom_cols = None
         proc = subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL, env=_calibre_child_env(),
@@ -448,7 +836,13 @@ class Channel:
     def _write_headers(self):
         return {"Content-Type": "application/json", "Accept": "application/json"}
 
-    def _write_post(self, path, payload, timeout=120):
+    def _write_post(self, path, payload, timeout=120, _retry=True):
+        # 单写队列下沉到最底层端点：set_field/remove_formats/delete/bridge 命令
+        # 全部串行（RLock，重试/嵌套调用可重入）。
+        with self.write_lock:
+            return self._write_post_unlocked(path, payload, timeout, _retry)
+
+    def _write_post_unlocked(self, path, payload, timeout=120, _retry=True):
         self.ensure_server()
         sep = "&" if "?" in path else "?"
         url = (self.base_url + path + sep + "library_id="
@@ -464,6 +858,11 @@ class Channel:
             raise ChannelError(
                 "写端点 HTTP %s %s: %s" % (e.code, path, text[:600]))
         except urllib.error.URLError as e:
+            # 复用到的外部 server 可能已退出：清 _external 后自启一次重试。
+            if _retry and getattr(self, "_external", False):
+                self._external = False
+                self._proc = None
+                return self._write_post(path, payload, timeout, _retry=False)
             raise ChannelError("写端点连接失败 %s: %s" % (path, e))
         try:
             ans = json.loads(body.decode("utf-8")) if body else None
@@ -487,8 +886,114 @@ class Channel:
             return ans["result"]
         return ans
 
-    def set_book_fields(self, book_id, changes, timeout=120):
+    _ITEM_TABLES = {
+        "authors": ("authors", "name"),
+        "tags": ("tags", "name"),
+        "series": ("series", "name"),
+        "publisher": ("publishers", "name"),
+    }
+
+    def _custom_column_meta(self):
+        """label → (表格列名, datatype, is_multiple)；只缓存 normalized 列。"""
+        if self._custom_cols is None:
+            try:
+                rows = self.sql(
+                    "SELECT id, label, datatype, is_multiple, normalized "
+                    "FROM custom_columns")
+            except sqlite3.Error:
+                rows = []
+            self._custom_cols = {
+                str(label): {"colnum": int(cid), "datatype": datatype,
+                             "is_multiple": bool(im), "normalized": bool(norm)}
+                for cid, label, datatype, im, norm in rows
+            }
+        return self._custom_cols
+
+    def _canonical_names(self, field):
+        """字段现有 item 名的大小写真值映射（casefold → 原值）。"""
+        if field in self._ITEM_TABLES:
+            table, col = self._ITEM_TABLES[field]
+        elif str(field).startswith("#"):
+            meta = self._custom_column_meta().get(str(field)[1:])
+            if (not meta or not meta.get("normalized")
+                    or meta.get("datatype") not in ("text", "series",
+                                                    "enumeration")):
+                return None
+            table, col = "custom_column_%d" % meta["colnum"], "value"
+        else:
+            return None
+        try:
+            rows = self.sql("SELECT %s FROM %s" % (col, table))
+        except sqlite3.Error:
+            return None
+        return {str(v).casefold(): v for (v,) in rows if v is not None}
+
+    @staticmethod
+    def _canon_value(value, names, multiple):
+        if multiple:
+            if isinstance(value, str):
+                value = [value]
+            return [names.get(str(x).casefold(), x) for x in value]
+        if isinstance(value, str):
+            return names.get(value.casefold(), value)
+        return value
+
+    @staticmethod
+    def _normalize_cover(value):
+        """GIF/BMP/WebP 封面 → JPEG（服务器 set-fields 只收 jpeg/png）。"""
+        if not isinstance(value, str) or not value.startswith("data:"):
+            return value
+        try:
+            raw = base64.b64decode(value.split(",", 1)[1])
+        except Exception:
+            return value
+        if raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n":
+            return value
+        try:
+            from PIL import Image
+
+            image = Image.open(io.BytesIO(raw))
+            image.load()
+            if image.format in ("JPEG", "PNG"):
+                return value
+            out = io.BytesIO()
+            image.convert("RGB").save(out, "JPEG", quality=95)
+            return ("data:image/jpeg;base64,"
+                    + base64.b64encode(out.getvalue()).decode("ascii"))
+        except Exception:
+            return value
+
+    def _prepare_changes(self, changes, allow_case_change=True):
+        changes = dict(changes)
+        if "cover" in changes:
+            changes["cover"] = self._normalize_cover(changes["cover"])
+        if allow_case_change:
+            return changes
+        custom = None
+        for field in list(changes):
+            if str(field).endswith("_index"):
+                continue
+            if field in self._ITEM_TABLES:
+                multiple = field in ("authors", "tags")
+            elif str(field).startswith("#"):
+                if custom is None:
+                    custom = self._custom_column_meta()
+                meta = custom.get(str(field)[1:])
+                if not meta:
+                    continue
+                multiple = meta.get("is_multiple")
+            else:
+                continue
+            names = self._canonical_names(field)
+            if not names:
+                continue
+            changes[field] = self._canon_value(changes[field], names, multiple)
+        return changes
+
+    def set_book_fields(self, book_id, changes, allow_case_change=True,
+                        timeout=120):
         """单书多字段写（GUI 同款端点）。返回受影响 book_id 集合。"""
+        changes = self._prepare_changes(changes, allow_case_change)
         ans = self._write_post(
             "/cdb/set-fields/%d" % int(book_id),
             {"changes": changes, "loaded_book_ids": [int(book_id)]},
@@ -527,6 +1032,52 @@ class Channel:
         csv = ",".join(str(int(i)) for i in ids)
         self._write_post("/cdb/delete-books/%s" % csv, None, timeout=timeout)
         self._note_write()
+
+    # ---------- server 插件桥：stock HTTP 没有的写操作 ----------
+    # 命令模块由 _shim/server_plugin.py 在 calibre-server 进程内注入
+    # （calibre.db.cli.cmd_mybooks_*），经通用 /cdb/cmd/{name}/0 调用。
+
+    def is_server_running(self):
+        if self._external:
+            if self.bridge_available is None:
+                self.bridge_available = self._probe_bridge()
+            return True
+        return bool(self._proc is not None and self._proc.poll() is None)
+
+    def _bridge_cmd(self, cmd, args, timeout=120):
+        if self.bridge_available is False:
+            raise ChannelError(
+                "当前 calibre-server 没有 mybooks bridge 插件（外部复用的 stock "
+                "server，或 customize.py.json 注册失败），无法执行 %s" % cmd)
+        ans = self.cdb_cmd(cmd, args, timeout=timeout)
+        if cmd != "mybooks_ping":
+            self._note_write()
+        return ans
+
+    def restore_book(self, book_id, timeout=120):
+        return self._bridge_cmd("mybooks_restore_book", [int(book_id)],
+                                timeout=timeout)
+
+    def remove_books_permanent(self, ids, timeout=180):
+        return self._bridge_cmd(
+            "mybooks_remove_permanent", [[int(i) for i in ids]],
+            timeout=timeout)
+
+    def remove_formats_db_only(self, book_id, fmts, timeout=120):
+        return self._bridge_cmd(
+            "mybooks_remove_formats_db_only",
+            [int(book_id), [str(f).upper() for f in fmts]], timeout=timeout)
+
+    def create_book_entry(self, mi_dict, cover_b64=None, add_duplicates=True,
+                          force_id=None, timeout=180):
+        return self._bridge_cmd(
+            "mybooks_create_book_entry",
+            [{_SER_CANARY: 2, "v": mi_dict}, cover_b64,
+             bool(add_duplicates), force_id], timeout=timeout)
+
+    def set_prefs(self, values, timeout=60):
+        return self._bridge_cmd("mybooks_set_prefs", [dict(values)],
+                                timeout=timeout)
 
     # ---------- metadata.db 只读直连 ----------
 

@@ -28,7 +28,7 @@ from calibre.utils.xmlparse import prepare_string_for_xml  # noqa: E402
 def test_fmt_sidx():
     assert fmt_sidx(1.0) == "1"
     assert fmt_sidx(3.5) == "3.50"
-    assert fmt_sidx(None) == ""
+    assert fmt_sidx(None) == "1"  # 真值：None → '1'
 
 
 def test_check_isbn():
@@ -44,6 +44,7 @@ def test_authors_to_string():
     assert authors_to_string(["甲", "乙"]) == "甲 & 乙"
     assert authors_to_string("甲") == "甲"
     assert authors_to_string([]) == ""
+    assert authors_to_string(["A&B", "C"]) == "A&&B & C"
 
 
 def test_prepare_string_for_xml():
@@ -85,16 +86,20 @@ def test_lang_as_iso639_1():
 
 def test_get_udc():
     udc = get_udc()
-    assert udc.decode("中文".encode("utf-8")) == "中文"
+    # 真值：decode(str/bytes) 都返回 ICU Any-Latin 转写（mybooks ascii_text 依赖）
+    assert udc.decode("中文".encode("utf-8")) == "Zhong Wen "
+    assert udc.decode("中文") == "Zhong Wen "
 
 
 def test_comments_to_html():
     text = "第一段\n第二行\n\n第二段"
     html = comments_to_html(text)
-    assert "<p>第一段" in html and "<br />" in html and "<p>第二段" in html
+    assert '<p class="description">第一段<br />第二行</p>' in html
+    assert '<p class="description">第二段</p>' in html
     already = "<p>已有<b>HTML</b></p>"
     assert comments_to_html(already) == already  # 已是 HTML 原样透传
-    assert comments_to_html("") == ""
+    assert comments_to_html("") == "<p></p>"
+    assert comments_to_html("a & b") == '<p class="description">a &amp; b</p>'
 
 
 def test_metadata_pojo():

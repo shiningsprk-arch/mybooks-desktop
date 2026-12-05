@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""backend/desktop_env 单测（安装布局解析 / manual.py 生成 / 设置预装 / 建库判定）。"""
+import os
+import sqlite3
+import sys
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "backend"))
+
+import desktop_env  # noqa: E402
+
+
+def _touch(path, content=b""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    mode = "wb" if isinstance(content, bytes) else "w"
+    with open(path, mode) as f:
+        f.write(content)
+
+
+def _make_frozen_tree(tmp_path):
+    bundle = tmp_path / "bundle"
+    app = tmp_path / "app"
+    _touch(str(bundle / "shim" / "calibre" / "__init__.py"), "")
+    _touch(str(bundle / "app" / "dist" / "index.html"), "<html></html>")
+    _touch(str(bundle / "webserver" / "resources" / "index.html"), "<html></html>")
+    _touch(str(bundle / "webserver" / "i18n" / "zh.json"), "{}")
+    _touch(str(bundle / "system-plugins" / "cbz_meta_reader.zip"), b"zip")
+    _touch(str(app / "calibre" / "calibre-server.exe"), b"exe")
+    _touch(str(app / "calibre" / "calibredb.exe"), b"exe")
+    _touch(str(app / "ffmpeg" / "ffmpeg.exe"), b"exe")
+    _touch(str(app / "backend" / "mybooks-backend.exe"), b"exe")
+    return str(app), str(bundle)
+
+
+def test_resolve_layout_frozen(tmp_path):
+    app, bundle = _make_frozen_tree(tmp_path)
+    data = tmp_path / "data"
+    lib = r"C:\mb-short-lib"  # pytest tmp_path 往往超过 calibre 的 75 字符上限
+    env = {
+        "MYBOOKS_DATA_DIR": str(data),
+        "MYBOOKS_LIBRARY": lib,
+    }
+    layout = desktop_env.resolve_layout(
+        environ=env, frozen=True,
+        executable=os.path.join(app, "backend", "mybooks-backend.exe"),
+        bundle_dir=bundle)
+    assert layout.app_dir == os.path.abspath(app)
+    assert layout.runtime_root == os.path.abspath(bundle)
+    assert layout.shim_dir == os.path.abspath(os.path.join(bundle, "shim"))
+    # Windows 大小写不敏感：portable 布局是 Calibre/，我们建的是 calibre/
+    assert os.path.normcase(layout.calibre_dir) == os.path.normcase(
+        os.path.abspath(os.path.join(app, "calibre")))
+    assert layout.ffmpeg_dir == os.path.abspath(os.path.join(app, "ffmpeg"))
+    assert layout.html_dir == os.path.abspath(os.path.join(bundle, "app", "dist"))
+    assert layout.library_dir == os.path.abspath(str(lib))
+    assert layout.system_plugins_dir == os.path.abspath(
+        os.path.join(bundle, "system-plugins"))
+    # 路径键全部是绝对路径
+    settings = layout.managed_settings(install_pending=True)
+    for key in ("html_path", "with_library", "user_database", "settings_path"):
+        assert settings[key], key
+    assert settings["user_database"].startswith("sqlite:///")
+
+
+def test_resolve_layout_missing_calibre(tmp_path):
+    bundle = tmp_path / "bundle"
+    _touch(str(bundle / "shim" / "calibre" / "__init__.py"), "")
+    _touch(str(bundle / "app" / "dist" / "index.html"), "<html></html>")
+    with pytest.raises(desktop_env.BootstrapError, match="calibre-server"):
+        desktop_env.resolve_layout(
+            environ={"MYBOOKS_DATA_DIR": str(tmp_path / "d"),
+                     "MYBOOKS_LIBRARY": str(tmp_path / "l")},
+            frozen=True,
+            executable=str(tmp_path / "app" / "backend" / "b.exe"),
+            bundle_dir=str(bundle))
+
+
+def test_render_manual_settings_execable(tmp_path):
+    settings = {"a": r"C:\x\y", "b": 1, "l": [1, 2]}
+    path = desktop_env.write_manual_settings(str(tmp_path), settings)
+    ns = {}
+    exec(compile(open(path, encoding="utf-8").read(), path, "exec"), ns)
+    assert ns["settings"] == settings
+
+
+def test_validate_library_path_length():
+    ok = "C:\\Users\\u\\MyBooks Library"
+    desktop_env.validate_library_path(ok)  # 不抛
+    with pytest.raises(desktop_env.BootstrapError):
+        desktop_env.validate_library_path("C:\\" + "x" * 80)
+
+
+def test_preload_settings_modules_isolation(tmp_path):
+    _touch(str(tmp_path / "manual.py"),
+           "settings = {'with_library': 'X'}\n")
+    _touch(str(tmp_path / "auto.py"), "this is not python !!!\n")
+    saved = {k: sys.modules.pop(k, None) for k in ("auto", "manual")}
+    try:
+        desktop_env.preload_settings_modules(str(tmp_path))
+        assert sys.modules["manual"].settings["with_library"] == "X"
+        assert sys.modules["auto"].settings == {}  # 坏配置 → 空（与上游 try/except 同）
+        assert desktop_env.detect_installed(str(tmp_path)) is False
+    finally:
+        for key, mod in saved.items():
+            sys.modules.pop(key, None)
+            if mod is not None:
+                sys.modules[key] = mod
+
+
+def test_library_ready(tmp_path):
+    assert not desktop_env._library_ready(str(tmp_path))
+    db = tmp_path / "metadata.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE books (id INTEGER)")
+    con.commit()
+    con.close()
+    assert desktop_env._library_ready(str(tmp_path))
+
+
+def test_apply_env(tmp_path):
+    layout = desktop_env.Layout(
+        app_dir=str(tmp_path), data_dir=str(tmp_path / "data"),
+        runtime_root=str(tmp_path), shim_dir=str(tmp_path / "shim"),
+        calibre_dir=str(tmp_path / "calibre"), ffmpeg_dir=str(tmp_path / "ffmpeg"),
+        html_dir=str(tmp_path), resource_dir=str(tmp_path),
+        i18n_dir=str(tmp_path), system_plugins_dir=str(tmp_path),
+        library_dir=str(tmp_path / "lib"), settings_dir=str(tmp_path / "settings"),
+        log_dir=str(tmp_path / "logs"))
+    env = {"PATH": r"C:\Windows"}
+    desktop_env.apply_env(layout, env)
+    assert env["SHIM_CALIBRE_BIN"] == layout.calibre_dir
+    assert env["CALIBRE_CONFIG_DIRECTORY"].endswith("calibre-config")
+    assert env["PATH"].startswith(layout.calibre_dir)
+    assert env["PYTHONUTF8"] == "1"

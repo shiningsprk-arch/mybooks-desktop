@@ -41,11 +41,11 @@ class Metadata:
     def __init__(self, title=None, authors=(), other=None, template_cache=None):
         self.title = title or _("Unknown")
         if isinstance(authors, str):
-            self.authors = [authors] if authors else []
+            self.authors = [authors] if authors else ["Unknown"]
         else:
-            self.authors = list(authors or [])
+            self.authors = list(authors or []) or ["Unknown"]
         self.author = list(self.authors)
-        self.author_sort = None
+        self.author_sort = "Unknown"
         self.author_sort_map = {}
         self.title_sort = None
         self.tags = []
@@ -164,44 +164,119 @@ class Metadata:
         return True
 
     def smart_update(self, other, replace_metadata=False):
-        """用 other 的非空字段更新 self（calibre 语义近似）：
-        - replace_metadata=True：other 有值就覆盖；
-        - 否则仅当 self 字段为空时填充；
-        - 多值字段（tags/languages/identifiers）做并集。"""
+        """真值语义：other 非空字段覆盖 self（replace=True 全量替换）。
+
+        关键点（7.6 实测，mybooks autofill/扫描合并依赖）：
+        - 两种模式都会复制 cover_data（取字节更长的一份）；
+        - replace=True：tags/identifiers/user_metadata 全量替换；
+        - replace=False：tags/user_metadata 大小写不敏感合并（保留 other 大小写），
+          identifiers 合并，comments 取更长文本，languages 非 'und' 才覆盖；
+        - series 为空时清空 series_index。
+        """
         if other is None:
             return
-        multi = {"tags": list, "languages": list, "identifiers": dict}
-        for field in ("title", "title_sort", "authors", "author_sort",
-                      "tags", "rating", "publisher", "comments", "languages",
-                      "identifiers", "series", "series_index", "pubdate",
-                      "timestamp", "last_modified"):
-            try:
-                value = getattr(other, field)
-            except AttributeError:
-                continue
-            if value is None or value == [] or value == {} or value == "":
-                continue
-            current = getattr(self, field, None)
-            if field in multi:
-                if current is None:
-                    setattr(self, field, copy.copy(value))
-                else:
-                    try:
-                        if isinstance(current, list):
-                            merged = list(current)
-                            for item in value:
-                                if item not in merged:
-                                    merged.append(item)
-                            setattr(self, field, merged)
-                        elif isinstance(current, dict):
-                            merged = dict(current)
-                            merged.update(value)
-                            setattr(self, field, merged)
-                    except Exception:
-                        setattr(self, field, value)
-                continue
-            if replace_metadata or current is None:
-                setattr(self, field, value)
+        unknown = "Unknown"
+        otitle = getattr(other, "title", None)
+        if otitle and otitle != unknown:
+            self.title = otitle
+            if hasattr(other, "title_sort"):
+                self.title_sort = other.title_sort
+
+        oa = list(getattr(other, "authors", None) or [])
+        self_unknown = (not self.authors or self.authors == [unknown])
+        if oa and (oa[0] != unknown or self_unknown):
+            self.authors = oa
+            if hasattr(other, "author_sort_map"):
+                self.author_sort_map = dict(
+                    getattr(other, "author_sort_map", None) or {})
+            if hasattr(other, "author_sort"):
+                self.author_sort = other.author_sort
+
+        simple_fields = ("series", "series_index", "rating", "publisher",
+                         "pubdate", "timestamp", "last_modified",
+                         "title_sort")
+
+        def non_null(src, attr, default=None):
+            value = getattr(src, attr, default)
+            if value in (None, [], {}, ""):
+                return default
+            return value
+
+        if replace_metadata:
+            for attr in simple_fields:
+                setattr(self, attr,
+                        getattr(other, attr,
+                                1.0 if attr == "series_index" else None))
+            self.tags = list(getattr(other, "tags", None) or [])
+            self.cover_data = (getattr(other, "cover_data", (None, None))
+                               or (None, None))
+            if hasattr(other, "get_all_user_metadata"):
+                self.set_all_user_metadata(
+                    other.get_all_user_metadata(make_copy=True))
+            if callable(getattr(other, "get_identifiers", None)):
+                self.set_identifiers(other.get_identifiers())
+            if getattr(other, "comments", None) is not None:
+                self.comments = other.comments
+        else:
+            for attr in simple_fields:
+                value = non_null(other, attr)
+                if value is not None:
+                    setattr(self, attr, value)
+
+            other_tags = list(getattr(other, "tags", None) or [])
+            if other_tags:
+                self_low = [str(t).lower() for t in (self.tags or [])]
+                merged = list(self.tags or [])
+                for tag in other_tags:
+                    low = str(tag).lower()
+                    if low in self_low:
+                        merged[self_low.index(low)] = tag
+                    else:
+                        merged.append(tag)
+                        self_low.append(low)
+                self.tags = merged
+
+            other_cover = getattr(other, "cover_data", None)
+            if other_cover and other_cover[-1]:
+                self_cover = self.cover_data or (None, None)
+                if len(other_cover[-1]) > len(self_cover[-1] or b""):
+                    self.cover_data = other_cover
+
+            if hasattr(other, "get_all_user_metadata"):
+                for key, meta in (other.get_all_user_metadata(
+                        make_copy=True) or {}).items():
+                    # 先取 self 原值，set_user_metadata 会用 other 的整份 meta 覆盖
+                    self_vals = list(self.get(key, []) or [])
+                    self.set_user_metadata(key, meta)
+                    if meta.get("datatype") == "text" and meta.get("is_multiple"):
+                        other_vals = list(other.get(key, []) or [])
+                        self_low = [str(t).lower() for t in self_vals]
+                        merged = list(self_vals)
+                        for val in other_vals:
+                            low = str(val).lower()
+                            if low in self_low:
+                                merged[self_low.index(low)] = val
+                            else:
+                                merged.append(val)
+                                self_low.append(low)
+                        self.set(key, merged)
+
+            my_comments = getattr(self, "comments", "") or ""
+            other_comments = getattr(other, "comments", "") or ""
+            if len(other_comments.strip()) > len(my_comments.strip()):
+                self.comments = other_comments
+
+            if callable(getattr(other, "get_identifiers", None)):
+                idents = self.get_identifiers()
+                idents.update({k: v for k, v in other.get_identifiers().items()
+                               if v is not None})
+                self.set_identifiers(idents)
+
+        other_lang = list(getattr(other, "languages", None) or [])
+        if other_lang and other_lang != ["und"]:
+            self.languages = other_lang
+        if not getattr(self, "series", None):
+            self.series_index = None
 
     def is_null(self, field):
         """calibre Metadata.is_null：未知/假值/空值（title=Unknown 也算空）。"""
