@@ -365,14 +365,22 @@ calibredb 现场建 6 本合成书 + 9 个自定义列 + 种子值）→ **`pyte
 bridge）→ `stage_release.py` → `choco install innosetup` → ISCC → 上传 artifact。
 缓存 pip/npm/cargo，避免重复解析依赖。
 
+**首次全绿（2026-12-05）**：[run 47497316413](https://github.com/shiningsprk-arch/mybooks-desktop/actions/runs/47497316413)
+（19 分钟，含 7.6 测试矩阵与 ISCC），产物
+`MyBooks-Desktop-Setup-0.1.0-dev.5.exe`（artifact 约 382 MB，含 calibre 7.6 +
+backend + ffmpeg；manual run 的版本号是 `0.1.0-dev.<run_number>`，tag 构建用 tag 版本）。
+首次跑顺前修掉的三处一次性问题：calibre portable 安装器没有 `/S`（`argv[1]` 才是
+目标目录，且路径 <59 字符）、Inno 缺 `SetupIconFile`、Inno 官方不带
+`ChineseSimplified.isl`（已随仓）。
+
 ### Phase 4 已知遗留
 
 - 本机没有 MSVC Build Tools / Inno Setup：Tauri 壳已用 MinGW GNU target
   `cargo check/build` 通过并实测拉起 frozen backend（本机 `%LOCALAPPDATA%` 不可写，
-  用 `MYBOOKS_WEBVIEW_DATA_DIR` 把 WebView2 用户数据改到可写目录）；安装器仍需 CI
-  （windows-latest + MSVC + choco innosetup）首次跑通。
+  用 `MYBOOKS_WEBVIEW_DATA_DIR` 把 WebView2 用户数据改到可写目录）；**CI 已用
+  windows-latest + MSVC + choco innosetup 出包成功**。
 - CI 首次可能踩的上游点：Nuxt2 `npm run build-spa` 的 eslint/Node 版本、calibre
-  portable `/S` 解包路径、Inno `ChineseSimplified.isl` 是否随包。均为一次性适配。
+  portable 解包路径、Inno `ChineseSimplified.isl` 是否随包。均为一次性适配（已解决）。
 - WebView2 依赖：安装器按 Win10 19041+ 设计（系统自带 Edge WebView2）；更老系统
   需要额外 bootstrapper（Tauri 配置已留 `webviewInstallMode`，Inno 侧尚未接）。
 - 自动更新（Tauri updater）未接；Phase 5 与 Release 一起做。
