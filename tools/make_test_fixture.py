@@ -171,13 +171,12 @@ def _books_count(lib: str):
         return -1
 
 
-def _has_columns(lib: str):
+def _has_label(lib: str, label: str) -> bool:
     try:
         con = sqlite3.connect(os.path.join(lib, "metadata.db"), timeout=5)
         try:
-            rows = con.execute("SELECT label FROM custom_columns").fetchall()
-            labels = {str(r[0]) for r in rows}
-            return {"category", "book_count"} <= labels
+            return bool(con.execute(
+                "SELECT 1 FROM custom_columns WHERE label=?", (label,)).fetchone())
         finally:
             con.close()
     except sqlite3.Error:
@@ -219,34 +218,21 @@ def make_fixture(calibre_bin: str, out_root: str) -> str:
         if not ok:
             raise SystemExit("calibredb add 失败（books=%s）：%s"
                              % (_books_count(lib), _log_tail(log_path)))
-    if not _has_columns(lib):
-        print("[fixture] add custom columns")
-        for label, name, datatype in COLUMNS:
-            if _has_label(lib, label):
-                continue
-            _run_until(calibre_bin,
-                       ["--with-library", lib, "add_custom_column",
-                        label, name, datatype], env,
-                       lambda label=label: _has_label(lib, label),
-                       timeout=180)
+    print("[fixture] ensure custom columns")
+    for label, name, datatype in COLUMNS:
+        if _has_label(lib, label):
+            continue
+        _run_until(calibre_bin,
+                   ["--with-library", lib, "add_custom_column",
+                    label, name, datatype], env,
+                   lambda label=label: _has_label(lib, label),
+                   timeout=180)
     missing = [label for label, _n, _d in COLUMNS if not _has_label(lib, label)]
     if missing:
         raise SystemExit("自定义列创建失败：%s" % missing)
     print("[fixture] OK books=%d columns=%s dir=%s"
           % (_books_count(lib), ",".join(c[0] for c in COLUMNS), lib))
     return lib
-
-
-def _has_label(lib: str, label: str) -> bool:
-    try:
-        con = sqlite3.connect(os.path.join(lib, "metadata.db"), timeout=5)
-        try:
-            return bool(con.execute(
-                "SELECT 1 FROM custom_columns WHERE label=?", (label,)).fetchone())
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return False
 
 
 def main(argv=None) -> int:
