@@ -78,7 +78,14 @@ $ffLicense = Get-ChildItem -Path $ffDir -Recurse -Include "LICENSE", "LICENSE.tx
 if ($ffLicense) { Copy-Item $ffLicense.FullName (Join-Path $Stage "licenses\FFMPEG-$($ffLicense.Name)") -Force }
 
 # ---------------- 许可证文本 ----------------
-Get-File "https://www.gnu.org/licenses/gpl-3.0.txt" (Join-Path $Stage "licenses\GPL-3.0.txt")
+# GPL-3.0 文本随仓（installer/licenses/GPL-3.0.txt）：CI 访问 www.gnu.org
+# 偶发被网络策略拒绝，许可证文本没必要每次联网拉。
+$gplLocal = Join-Path $PSScriptRoot "licenses\GPL-3.0.txt"
+if (Test-Path $gplLocal) {
+    Copy-Item $gplLocal (Join-Path $Stage "licenses\GPL-3.0.txt") -Force
+} else {
+    Get-File "https://www.gnu.org/licenses/gpl-3.0.txt" (Join-Path $Stage "licenses\GPL-3.0.txt")
+}
 
 # ---------------- 来源说明 ----------------
 @"
