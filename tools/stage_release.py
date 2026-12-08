@@ -51,6 +51,23 @@ def main(argv=None) -> int:
     stage = os.path.abspath(args.stage)
     _require(shell, "Tauri 壳")
     _require(os.path.join(backend, "mybooks-backend.exe"), "backend")
+    reader_root = os.path.join(backend, "_internal", "myreader-static")
+    for rel, label in (
+            ("readerx/open.html", "MyReader readerx"),
+            ("reader.html", "MyReader reader.html"),
+            ("reader.txt", "MyReader RSC reader.txt"),
+            ("runtime-config.js", "MyReader runtime-config"),
+            ("_next/static/chunks", "MyReader _next chunks"),
+            ("vendor/pdfjs/pdf.min.mjs", "MyReader pdfjs vendor")):
+        _require(os.path.join(reader_root, rel), label)
+    for dirpath, _dirnames, filenames in os.walk(reader_root):
+        if "sw.js" in filenames or "sw.js.map" in filenames:
+            raise SystemExit("MyReader 静态产物含 stale sw.js：%s" %
+                             os.path.join(dirpath, "sw.js"))
+        for name in filenames:
+            if name.startswith("swe-worker-"):
+                raise SystemExit("MyReader 静态产物含 stale swe-worker：%s" %
+                                 os.path.join(dirpath, name))
     _require(os.path.join(vendor, "calibre", "calibre-server.exe"), "calibre")
     _require(os.path.join(vendor, "ffmpeg", "ffmpeg.exe"), "ffmpeg")
 

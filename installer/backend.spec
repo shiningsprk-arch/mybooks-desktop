@@ -25,6 +25,7 @@ CLONE = os.environ.get("MYBOOKS_CLONE") or os.path.join(
 SHIM = os.path.join(ROOT, "shim")
 APP_DIST = os.environ.get("MYBOOKS_APP_DIST", "")
 SYSTEM_PLUGINS = os.environ.get("MYBOOKS_SYSTEM_PLUGINS", "")
+MYREADER_STATIC = os.environ.get("MYBOOKS_MYREADER_STATIC", "")
 
 # collect_data_files/collect_submodules 需要包可导入（Analysis 的 pathex 此时还未生效）
 if CLONE not in sys.path:
@@ -51,6 +52,9 @@ datas = []
 add_tree(datas, SHIM, "shim")
 add_tree(datas, APP_DIST, "app/dist")
 add_tree(datas, SYSTEM_PLUGINS, "system-plugins")
+# MyReader 静态导出（readerx/open.html + _next/static）；缺省不打包，
+# tools/build_backend.py 会强制要求发布构建传入 --myreader-static。
+add_tree(datas, MYREADER_STATIC, "myreader-static")
 webserver_datas = collect_data_files("webserver")
 if not webserver_datas:
     raise SystemExit("collect_data_files('webserver') 为空：CLONE=%r 不对？" % CLONE)

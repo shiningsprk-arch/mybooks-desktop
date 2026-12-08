@@ -27,6 +27,7 @@ def _make_frozen_tree(tmp_path):
     _touch(str(bundle / "webserver" / "resources" / "index.html"), "<html></html>")
     _touch(str(bundle / "webserver" / "i18n" / "zh.json"), "{}")
     _touch(str(bundle / "system-plugins" / "cbz_meta_reader.zip"), b"zip")
+    _touch(str(bundle / "myreader-static" / "readerx" / "open.html"), "<html></html>")
     _touch(str(app / "calibre" / "calibre-server.exe"), b"exe")
     _touch(str(app / "calibre" / "calibredb.exe"), b"exe")
     _touch(str(app / "ffmpeg" / "ffmpeg.exe"), b"exe")
@@ -57,14 +58,20 @@ def test_resolve_layout_frozen(tmp_path):
     assert layout.library_dir == os.path.abspath(str(lib))
     assert layout.system_plugins_dir == os.path.abspath(
         os.path.join(bundle, "system-plugins"))
+    assert layout.myreader_static_dir == os.path.abspath(
+        os.path.join(bundle, "myreader-static"))
     # 路径键全部是绝对路径
     settings = layout.managed_settings(install_pending=True)
     for key in ("html_path", "with_library", "user_database", "settings_path"):
         assert settings[key], key
     assert settings["user_database"].startswith("sqlite:///")
-    # 桌面端不捆绑 MyReader，必须强制回退到 app/dist 自带阅读器
+    # 静态层未启动（reader_available=False）必须回退到 app/dist 自带阅读器
     assert settings["EPUB_VIEWER"] == "epubjs.html"
     assert settings["PDF_READER"] == "pdfjs.html"
+    # 静态层可用时默认 MyReader（EPUB/PDF/CBZ/FB2 同一个内嵌入口）
+    reader_settings = layout.managed_settings(install_pending=True, reader_available=True)
+    assert reader_settings["EPUB_VIEWER"] == "MyReader"
+    assert reader_settings["PDF_READER"] == "MyReader"
     assert settings["static_url_prefix"] == "/__mybooks_static__/"
 
 

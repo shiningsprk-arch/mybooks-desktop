@@ -43,6 +43,10 @@ from desktop_env import (  # noqa: E402
     write_json_atomic,
     write_manual_settings,
 )
+from myreader_static_server import (  # noqa: E402
+    start_from_layout as start_reader_static,
+    static_root_ready as reader_static_ready,
+)
 
 CONTROL_TOKEN_HEADER = "X-MyBooks-Token"
 
@@ -67,7 +71,8 @@ def _parse_args(argv):
     return parser.parse_args(argv)
 
 
-def _start_control_server(tornado_loop, app_port: int, token: str):
+def _start_control_server(tornado_loop, app_port: int, token: str,
+                          reader_server=None):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
@@ -104,8 +109,15 @@ def _start_control_server(tornado_loop, app_port: int, token: str):
 
         def do_GET(self):
             if self.path.split("?")[0] in ("/health", "/"):
-                return self._json(200, {"status": "ok", "pid": os.getpid(),
-                                        "port": app_port})
+                reader_port = getattr(reader_server, "port", 0) if reader_server else 0
+                reader_alive = bool(reader_server and reader_server.probe())
+                payload = {"status": "ok", "pid": os.getpid(),
+                           "port": app_port,
+                           "reader": "ok" if reader_alive else "down",
+                           "reader_port": reader_port or None}
+                if reader_port and not reader_alive:
+                    payload["reader_hint"] = "reader static server unresponsive; restart the app"
+                return self._json(200, payload)
             if self.path.split("?")[0] == "/shutdown":
                 return self._shutdown()
             return self._json(404, {"err": "notfound"})
@@ -258,6 +270,20 @@ def _watch_parent(loop, parent_pid: int) -> None:
     threading.Thread(target=run, name="parent-watch", daemon=True).start()
 
 
+def _start_reader_static(layout: Layout, host: str, port: int):
+    """启动 MyReader 静态服务器；静态产物缺失/启动失败时返回 None（回退内置阅读器）。"""
+    static_root = getattr(layout, "myreader_static_dir", "")
+    if not reader_static_ready(static_root):
+        _log("MyReader 静态产物缺失（%r），回退 epubjs/pdfjs 阅读器" % static_root)
+        return None
+    try:
+        server = start_reader_static(layout, host, port, log=_log)
+        return server
+    except Exception as exc:  # noqa: BLE001 - 回退而非阻塞桌面启动
+        _log("MyReader 静态服务器启动失败：%s（回退 epubjs/pdfjs）" % exc)
+        return None
+
+
 def run(argv=None) -> int:
     args = _parse_args(argv if argv is not None else sys.argv[1:])
     if args.data_dir:
@@ -277,19 +303,31 @@ def run(argv=None) -> int:
         if args.print_layout:
             for name in ("app_dir", "data_dir", "runtime_root", "shim_dir",
                          "calibre_dir", "ffmpeg_dir", "html_dir", "library_dir",
-                         "settings_dir", "system_plugins_dir", "log_dir"):
+                         "settings_dir", "system_plugins_dir",
+                         "myreader_static_dir", "log_dir"):
                 print("%-20s %s" % (name, getattr(layout, name)))
             return 0
         layout.ensure_dirs()
-        install_pending = not detect_installed(layout.settings_dir)
-        settings = layout.managed_settings(install_pending)
-        write_manual_settings(layout.settings_dir, settings)
-        apply_env(layout)
 
         # 端口：显式 --port / MYBOOKS_PORT 优先，占用则自动换空闲端口
         host = args.host or "127.0.0.1"
         preferred = int(os.environ.get("MYBOOKS_PORT") or 8080)
         port = pick_port(host, preferred)
+
+        # MyReader 静态层：必须在写 manual.py / import webserver 之前启动，
+        # 这样 EPUB_VIEWER/PDF_READER 能按「静态层是否真的可用」决定，
+        # /readerx 的 302 端口也随即可用。syncdb 子进程不需要它。
+        reader_server = None
+        if not args.syncdb:
+            reader_server = _start_reader_static(layout, host, port)
+            if reader_server is not None:
+                atexit.register(reader_server.stop)
+
+        install_pending = not detect_installed(layout.settings_dir)
+        settings = layout.managed_settings(
+            install_pending, reader_available=reader_server is not None)
+        write_manual_settings(layout.settings_dir, settings)
+        apply_env(layout)
 
         # 设置目录必须先于 webserver 导入进入 sys.path：webserver.loader 在
         # import 时就会 `import auto` / `import manual`；shim 先于 mybooks 根，
@@ -316,7 +354,8 @@ def run(argv=None) -> int:
         install_platform()
         # 必须先于 webmain.main()：Application 构造时就会启动 autoreload
         disable_tornado_autoreload()
-        patch_upstream_paths(layout)
+        patch_upstream_paths(
+            layout, reader_port=reader_server.port if reader_server else None)
 
         if args.syncdb:
             sys.argv = _build_options_argv(layout, host, port) + ["--syncdb"]
@@ -328,7 +367,7 @@ def run(argv=None) -> int:
             _run_syncdb(layout)
 
         token = secrets.token_hex(16)
-        control = _start_control_server(loop, port, token)
+        control = _start_control_server(loop, port, token, reader_server)
         control_port = control.server_address[1]
 
         state = {
@@ -337,6 +376,7 @@ def run(argv=None) -> int:
             "port": port,
             "control_port": control_port,
             "control_token": token,
+            "reader_port": reader_server.port if reader_server else None,
             "library": layout.library_dir,
             "data_dir": layout.data_dir,
             "log": os.path.join(layout.log_dir, "mybooks.log"),
@@ -350,6 +390,11 @@ def run(argv=None) -> int:
         def _cleanup():
             try:
                 control.shutdown()
+            except Exception:
+                pass
+            try:
+                if reader_server is not None:
+                    reader_server.stop()
             except Exception:
                 pass
             try:

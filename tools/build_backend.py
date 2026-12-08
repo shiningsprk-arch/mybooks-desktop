@@ -48,7 +48,7 @@ def build_calibre_plugins(clone: str, out_dir: str) -> str:
     return out_dir
 
 
-def verify(dist_root: str) -> None:
+def verify(dist_root: str, require_myreader: bool = True) -> None:
     exe = os.path.join(dist_root, "mybooks-backend.exe")
     internal = os.path.join(dist_root, "_internal")
     checks = {
@@ -61,6 +61,25 @@ def verify(dist_root: str) -> None:
         os.path.join(internal, "webserver", "resources"): "webserver resources",
         os.path.join(internal, "system-plugins"): "calibre plugin zips",
     }
+    if require_myreader:
+        reader_root = os.path.join(internal, "myreader-static")
+        checks[os.path.join(reader_root, "readerx", "open.html")] = "MyReader readerx"
+        checks[os.path.join(reader_root, "reader.html")] = "MyReader reader.html"
+        checks[os.path.join(reader_root, "reader.txt")] = "MyReader RSC reader.txt"
+        checks[os.path.join(reader_root, "runtime-config.js")] = \
+            "MyReader runtime-config"
+        checks[os.path.join(reader_root, "_next", "static", "chunks")] = \
+            "MyReader _next chunks"
+        checks[os.path.join(reader_root, "vendor", "pdfjs", "pdf.min.mjs")] = \
+            "MyReader pdfjs vendor"
+        for dirpath, _dirnames, filenames in os.walk(reader_root):
+            if "sw.js" in filenames or "sw.js.map" in filenames:
+                raise SystemExit("MyReader 静态产物含 stale sw.js：%s" %
+                                 os.path.join(dirpath, "sw.js"))
+            for name in filenames:
+                if name.startswith("swe-worker-"):
+                    raise SystemExit("MyReader 静态产物含 stale swe-worker：%s" %
+                                     os.path.join(dirpath, name))
     missing = [label for path, label in checks.items() if not os.path.exists(path)]
     if missing:
         raise SystemExit("产物缺失：%s" % ", ".join(missing))
@@ -75,6 +94,12 @@ def main(argv=None) -> int:
     parser.add_argument("--mybooks", default=os.environ.get("MYBOOKS_CLONE") or _default_clone())
     parser.add_argument("--app-dist", default=os.environ.get("MYBOOKS_APP_DIST", ""))
     parser.add_argument("--system-plugins", default="")
+    parser.add_argument("--myreader-static",
+                        default=os.environ.get("MYBOOKS_MYREADER_STATIC", ""),
+                        help="MyReader 静态导出目录（含 readerx/open.html）；"
+                             "默认 build/myreader-static")
+    parser.add_argument("--allow-missing-myreader", action="store_true",
+                        help="允许不带 MyReader（仅开发用；发布包必须带）")
     parser.add_argument("--dist", default=os.path.join(REPO, "dist"))
     parser.add_argument("--work", default=os.path.join(REPO, "build", "pyinstaller"))
     args = parser.parse_args(argv)
@@ -98,11 +123,28 @@ def main(argv=None) -> int:
     else:
         plugins = build_calibre_plugins(clone, os.path.join(REPO, "build", "calibre-plugins"))
 
+    myreader_static = args.myreader_static
+    if not myreader_static:
+        candidate = os.path.join(REPO, "build", "myreader-static")
+        if os.path.isfile(os.path.join(candidate, "readerx", "open.html")):
+            myreader_static = candidate
+    if myreader_static:
+        myreader_static = os.path.abspath(myreader_static)
+        if not os.path.isfile(os.path.join(myreader_static, "readerx", "open.html")):
+            raise SystemExit(
+                "MyReader 静态目录无效（缺 readerx/open.html）：%s\n"
+                "先运行 tools/build_myreader_static.py" % myreader_static)
+    elif not args.allow_missing_myreader:
+        raise SystemExit(
+            "缺少 MyReader 静态产物：请先运行 tools/build_myreader_static.py，"
+            "或用 --myreader-static 指定；仅本地调试可加 --allow-missing-myreader")
+
     env = dict(os.environ)
     env.update({
         "MYBOOKS_CLONE": clone,
         "MYBOOKS_APP_DIST": app_dist,
         "MYBOOKS_SYSTEM_PLUGINS": plugins,
+        "MYBOOKS_MYREADER_STATIC": myreader_static,
     })
     os.makedirs(args.dist, exist_ok=True)
     os.makedirs(args.work, exist_ok=True)
@@ -110,7 +152,8 @@ def main(argv=None) -> int:
         [sys.executable, "-m", "PyInstaller", os.path.join(REPO, "installer", "backend.spec"),
          "--noconfirm", "--clean", "--distpath", args.dist, "--workpath", args.work],
         env=env, cwd=REPO)
-    verify(os.path.join(args.dist, "mybooks-backend"))
+    verify(os.path.join(args.dist, "mybooks-backend"),
+           require_myreader=not args.allow_missing_myreader)
     return 0
 
 

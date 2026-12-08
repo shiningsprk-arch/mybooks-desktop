@@ -23,9 +23,70 @@ permissions:
   contents: write
 
 jobs:
+  myreader-static:
+    # MyReader 静态导出（Next output: 'export'）。安装包内没有 Node 运行时，
+    # 这份产物由 backend/_internal/myreader-static 提供，Tornado 静态服务器托管。
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout mybooks-desktop
+        uses: actions/checkout@v4
+
+      - name: Checkout MyReader (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: PoxenStudio/myreader
+          ref: 968cc685593c2d51a357943aab84f0de0b40bb4f
+          path: .upstream/myreader
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: recursive
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm 11
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/pnpm/store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('.upstream/myreader/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+
+      - name: Install Node deps
+        working-directory: .upstream/myreader
+        run: pnpm install --frozen-lockfile
+
+      - name: Build MyReader static export
+        run: >
+          python tools/build_myreader_static.py
+          --source .upstream/myreader
+          --out build/myreader-static
+          --no-install
+
+      - name: Upload MyReader static
+        uses: actions/upload-artifact@v4
+        with:
+          name: myreader-static
+          path: build/myreader-static
+          retention-days: 14
+
   build:
     runs-on: windows-latest
     timeout-minutes: 90
+    needs: myreader-static
     env:
       MYBOOKS_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.mybooks_ref || 'v4.8.0' }}
       PYTHONUTF8: "1"
@@ -80,11 +141,26 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build-spa
 
+      - name: Download MyReader static
+        uses: actions/download-artifact@v4
+        with:
+          name: myreader-static
+          path: build/myreader-static
+
+      - name: Verify MyReader static artifact
+        shell: pwsh
+        run: |
+          $open = "build/myreader-static/readerx/open.html"
+          if (-not (Test-Path $open)) {
+            throw "MyReader static artifact is missing $open"
+          }
+
       - name: Build backend (PyInstaller onedir)
         run: >
           python tools/build_backend.py
           --mybooks .upstream/mybooks
           --app-dist .upstream/mybooks/app/dist
+          --myreader-static build/myreader-static
 
       - name: Install Tauri CLI
         run: npm install -g @tauri-apps/cli@^2

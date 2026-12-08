@@ -6,6 +6,8 @@ __pycache__/
 .pytest_cache/
 dist/
 build/
+# MyReader 静态导出产物（tools/build_myreader_static.py 生成，不入库）
+build/myreader-static/
 
 # 测试书路径等本机环境信息不出现在任何提交文件里（spike_lib.py 用环境变量或本地默认值，README 说明）
 

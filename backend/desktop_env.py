@@ -111,6 +111,7 @@ class Layout:
     library_dir: str
     settings_dir: str
     log_dir: str
+    myreader_static_dir: str = ""  # MyReader 静态导出产物（readerx/open.html 所在）
 
     @property
     def db_path(self) -> str:
@@ -149,17 +150,23 @@ class Layout:
                      os.path.join(self.data_dir, "calibre-cache")):
             os.makedirs(path, exist_ok=True)
 
-    def managed_settings(self, install_pending: bool) -> dict:
-        """桌面端强制设置（写入 manual.py）。"""
+    def managed_settings(self, install_pending: bool,
+                         reader_available: bool = False) -> dict:
+        """桌面端强制设置（写入 manual.py）。
+
+        ``reader_available``：MyReader 静态层已构建且静态服务器启动成功时，
+        默认使用 MyReader 阅读 EPUB/PDF/CBZ/FB2；否则回退到 app/dist 自带的
+        epub.js / pdf.js（安装包在缺少静态产物时仍可阅读）。
+        """
         settings = {
             "STANDALONE": True,
             # 桌面端由 Tauri 壳负责更新，关闭上游的版本检查/自动升级提示
             "AUTO_CHECKING_NEW_VERSION": False,
-            # MyReader 没有随桌面端分发（Docker 由 nginx 反代 /readerx）。上游默认
-            # EPUB_VIEWER/PDF_READER=MyReader，会让 /read/<id> 302 到 /readerx/open
-            # 后 404；这里强制回退到 app/dist 自带阅读器（epubjs / pdf.js）。
-            "EPUB_VIEWER": "epubjs.html",
-            "PDF_READER": "pdfjs.html",
+            # 上游 /read/<id> 在 EPUB_VIEWER=MyReader 时 302 到 /readerx/open，
+            # 由静态服务器的 302 转给 MyReader；静态层缺失时必须回退到内置
+            # 阅读器（epubjs / pdf.js），否则 /readerx 会 404。
+            "EPUB_VIEWER": "MyReader" if reader_available else "epubjs.html",
+            "PDF_READER": "MyReader" if reader_available else "pdfjs.html",
             # Tornado Application 会按 static_path 自动注册一个 /static/ 前缀的
             # StaticFileHandler（root=app/dist），把 /static/foo 映射成
             # app/dist/foo 而不是 app/dist/static/foo → 内置 epubjs 阅读器的
@@ -331,6 +338,20 @@ def resolve_layout(environ=None, frozen=None, executable=None,
         ]
         system_plugins = _first_existing_dir(cands) or cands[0]
 
+    if frozen:
+        myreader_candidates = [
+            _env(environ, "MYBOOKS_MYREADER_STATIC"),
+            os.path.join(meipass, "myreader-static"),
+            os.path.join(app_dir, "myreader-static"),
+        ]
+    else:
+        myreader_candidates = [
+            _env(environ, "MYBOOKS_MYREADER_STATIC"),
+            os.path.join(repo_dir, "build", "myreader-static"),
+            os.path.join(app_dir, "myreader-static"),
+        ]
+    myreader_static_dir = _first_existing_dir(myreader_candidates)
+
     library_default = (default_library_dir(environ, app_dir) if frozen
                        else default_library_dir(environ))
     library_dir = _abspath(_env(environ, "MYBOOKS_LIBRARY") or library_default)
@@ -349,6 +370,7 @@ def resolve_layout(environ=None, frozen=None, executable=None,
         resource_dir=resource_dir,
         i18n_dir=i18n_dir,
         system_plugins_dir=system_plugins,
+        myreader_static_dir=myreader_static_dir,
         library_dir=library_dir,
         settings_dir=settings_dir,
         log_dir=log_dir,
@@ -561,7 +583,7 @@ def spa_fallback_allowed(path: str) -> bool:
     return clean.split("/", 1)[0].lower() not in SPA_FALLBACK_EXCLUDE
 
 
-def patch_upstream_paths(layout: Layout) -> None:
+def patch_upstream_paths(layout: Layout, reader_port: int = None) -> None:
     """把上游写死在 Docker 布局（/data/...）上的模块常量改到桌面数据目录。
 
     这些常量不是 CONF 项（上游没有提供配置键），只能在 import webserver 之后、
@@ -621,9 +643,20 @@ def patch_upstream_paths(layout: Layout) -> None:
     except Exception:
         pass
 
+    # MyReader 静态层经 /api/book/<id>/filepath 服务端到服务端取物理路径读流；
+    # 上游白名单只有 epub/pdf/fb2，桌面端补 cbz（漫画包）。
+    try:
+        from webserver.handlers import book as book_handler
+        formats = tuple(book_handler.BookFilePath.STREAMABLE_FORMATS)
+        if "cbz" not in formats:
+            book_handler.BookFilePath.STREAMABLE_FORMATS = formats + ("cbz",)
+    except Exception:
+        logging.warning("BookFilePath.STREAMABLE_FORMATS 补 cbz 失败", exc_info=True)
+
     # 上游 Docker 用 nginx `try_files $uri /index.html` 做 history fallback；
     # 桌面端直接挂 tornado StaticFileHandler，刷新/直达 /book/1 会 404，
     # Tauri 壳的全页导航（target=_blank 兜底）也会踩。这里补同样的回退。
+    # /readerx/* 不参与 fallback：它属于 MyReader 静态服务器，按端口 302。
     try:
         from webserver.handlers import static_files as static_handler
 
@@ -642,6 +675,35 @@ def patch_upstream_paths(layout: Layout) -> None:
 
             handler_cls.get = _spa_get
             handler_cls._mybooks_spa_fallback = True
+
+        if reader_port and not getattr(handler_cls, "_mybooks_readerx", False):
+            _readerx_prev = handler_cls.get
+
+            async def _spa_get_readerx(self, path, include_body=True):
+                # /readerx/open?... 是 MyBooks 生成的 MyReader 入口。静态服务器
+                # 可能与 MyBooks 不同端口，且用户可能经 LAN IP（请求 Host）访问，
+                # 因此用请求 Host 的主机名、只替换端口。
+                if path == "readerx" or path.startswith("readerx/"):
+                    import urllib.parse
+                    parts = urllib.parse.urlsplit("//" + self.request.host)
+                    host = parts.hostname or "127.0.0.1"
+                    if ":" in host and not host.startswith("["):
+                        host = "[%s]" % host
+                    proto = (self.request.headers.get("X-Forwarded-Proto")
+                             or self.request.protocol)
+                    proto = proto.split(",")[0].strip().lower()
+                    if proto not in ("http", "https"):
+                        proto = "http"
+                    target = "%s://%s:%d/%s" % (
+                        proto, host, int(reader_port), path)
+                    if self.request.query:
+                        target += "?" + self.request.query
+                    self.redirect(target, permanent=False)
+                    return
+                return await _readerx_prev(self, path, include_body)
+
+            handler_cls.get = _spa_get_readerx
+            handler_cls._mybooks_readerx = True
     except Exception:
         logging.warning("SPA history fallback 补丁安装失败", exc_info=True)
 

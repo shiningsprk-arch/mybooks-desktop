@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Url};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -163,6 +163,21 @@ fn backend_exe() -> Option<PathBuf> {
     None
 }
 
+#[derive(Clone)]
+struct HealthTarget {
+    port: u16,
+    control_port: u16,
+    token: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Health {
+    Ok,
+    /// The backend answers but its embedded MyReader static server is dead.
+    ReaderDown,
+    Down,
+}
+
 fn http_ok(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
@@ -174,6 +189,53 @@ fn http_ok(port: u16) -> bool {
     );
     let mut buf = [0u8; 32];
     matches!(stream.read(&mut buf), Ok(n) if n >= 3 && buf.starts_with(b"HTT"))
+}
+
+/// Read the backend control server's `/health` JSON (token-authenticated).
+fn control_health(target: &HealthTarget) -> Option<serde_json::Value> {
+    if target.control_port == 0 {
+        return None;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], target.control_port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MyBooks-Token: {}\r\nConnection: close\r\n\r\n",
+        target.token
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut text = String::new();
+    stream.read_to_string(&mut text).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    serde_json::from_str(body.trim()).ok()
+}
+
+/// Health of the whole desktop backend: MyBooks itself plus the embedded
+/// MyReader static server the control endpoint reports on.
+fn backend_health(target: &HealthTarget) -> Health {
+    if let Some(value) = control_health(target) {
+        let reader = value.get("reader").and_then(|v| v.as_str()).unwrap_or("");
+        let reader_port = value
+            .get("reader_port")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        // reader_port == 0 means this install has no MyReader static layer
+        // (built-in epubjs/pdf.js fallback) — that is not a failure.
+        if reader_port != 0 && reader != "ok" {
+            return Health::ReaderDown;
+        }
+        return Health::Ok;
+    }
+    // The control thread is unreachable. Fall back to the MyBooks probe so a
+    // transient control-endpoint hiccup does not restart a healthy backend.
+    if http_ok(target.port) {
+        Health::Ok
+    } else {
+        Health::Down
+    }
 }
 
 fn spawn_backend(cfg: &DesktopConfig) -> Result<BackendProc, String> {
@@ -336,15 +398,25 @@ fn start_monitor(app: AppHandle) {
             if state.quitting.load(Ordering::SeqCst) {
                 return;
             }
-            let port = state.backend.lock().unwrap().as_ref().map(|b| b.port);
-            let healthy = port.map(http_ok).unwrap_or(false);
-            if healthy {
+            let target = state.backend.lock().unwrap().as_ref().map(|b| HealthTarget {
+                port: b.port,
+                control_port: b.control_port,
+                token: b.token.clone(),
+            });
+            let health = match &target {
+                Some(target) => backend_health(target),
+                None => Health::Down,
+            };
+            if health == Health::Ok {
                 failures = 0;
                 continue;
             }
             failures += 1;
             if failures < 2 {
                 continue;
+            }
+            if health == Health::ReaderDown {
+                eprintln!("[monitor] MyReader static server unresponsive; restarting backend");
             }
             failures = 0;
             let handle = app.clone();
@@ -392,14 +464,16 @@ fn open_in_browser(app: &AppHandle) {
 }
 
 fn open_external_url(url: &str) {
-    // 只放行浏览器/邮件协议；WebView 里的 target=_blank 外链交给系统默认程序
+    // 只放行浏览器/邮件协议；WebView 里的 target=_blank 外链交给系统默认程序。
+    // 不用 `cmd /C start`：URL 里的 `&` 会被 cmd 当作命令分隔符（命令注入），
+    // rundll32 直接接收 argv，不经过 shell。
     if !(url.starts_with("http://") || url.starts_with("https://")
         || url.starts_with("mailto:"))
     {
         return;
     }
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", url])
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -424,7 +498,26 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("MyBooks")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        // 左键直接唤起主窗口；右键仍然弹菜单。
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            // Windows 上左键抬起和双击都会派发；两者都做幂等的 show_main，
+            // 避免用户双击时因为吞掉第一次 Click 而毫无反应。
+            let activate = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if activate {
+                show_main(tray.app_handle());
+            }
+        })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
             "browser" => open_in_browser(app),

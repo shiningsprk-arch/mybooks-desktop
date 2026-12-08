@@ -1,0 +1,47 @@
+diff --git a/app/next.config.mjs b/app/next.config.mjs
+index 45ab2f9..704a601 100644
+--- a/app/next.config.mjs
++++ b/app/next.config.mjs
+@@ -21,7 +21,12 @@ if (isDev) {
+   initOpenNextCloudflareForDev();
+ }
+ 
+-const exportOutput = appPlatform !== 'web' && !isDev;
++// mybooks-desktop static embed: NEXT_OUTPUT_EXPORT=true forces a static
++// export while keeping NEXT_PUBLIC_APP_PLATFORM=web (so the app takes the
++// web code paths — same-origin /api/mybooks/* compat layer — but ships as
++// plain HTML/JS served by the Python backend instead of a Node server).
++const staticExport = process.env['NEXT_OUTPUT_EXPORT'] === 'true' && !isDev;
++const exportOutput = (appPlatform !== 'web' && !isDev) || staticExport;
+ // Self-hosted Docker deployments (see document/MyReader_Embedded_WebApp.md)
+ // build with `pnpm build-web-standalone`, which sets this via .env.docker.
+ // Standalone output traces the actually-imported dependency graph into
+@@ -42,7 +47,7 @@ const nextConfig = {
+   // Emit browser source maps for the Tauri export build so Sentry can
+   // symbolicate crashes. `scripts/upload-sourcemaps.mjs` uploads them after the
+   // build and strips the .map files, so they never ship inside the app bundle.
+-  productionBrowserSourceMaps: exportOutput,
++  productionBrowserSourceMaps: exportOutput && !staticExport,
+   ...(standaloneOutput ? { outputFileTracingRoot: path.join(__dirname, '..') } : {}),
+   pageExtensions: exportOutput ? ['jsx', 'tsx'] : ['js', 'jsx', 'ts', 'tsx'],
+   // Note: This feature is required to use the Next.js Image component in SSG mode.
+@@ -115,6 +120,9 @@ const nextConfig = {
+         ]),
+   ],
+   async rewrites() {
++    // Static export can't serve rewrites; the Python static server handles
++    // `/reader/:ids` → `/reader?ids=` (see mybooks-desktop backend).
++    if (staticExport) return [];
+     return [
+       {
+         source: '/reader/:ids',
+@@ -131,6 +139,9 @@ const nextConfig = {
+     ];
+   },
+   async headers() {
++    // Static export emits no server to apply headers; the Python static
++    // server sets Cache-Control for /_next/static and HTML revalidation.
++    if (staticExport) return [];
+     return [
+       {
+         source: '/.well-known/apple-app-site-association',

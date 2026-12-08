@@ -1,0 +1,28 @@
+diff --git a/app/src/app/api/mybooks/local-file/route.ts b/app/src/app/api/mybooks/local-file/route.ts
+index 232d204..a1e9efe 100644
+--- a/app/src/app/api/mybooks/local-file/route.ts
++++ b/app/src/app/api/mybooks/local-file/route.ts
+@@ -27,9 +27,10 @@ const MIME_BY_EXT: Record<string, string> = {
+   '.epub': 'application/epub+zip',
+   '.pdf': 'application/pdf',
+   '.fb2': 'application/x-fictionbook+xml',
++  '.cbz': 'application/vnd.comicbook+zip',
+ };
+ 
+-const ALLOWED_FORMATS = new Set(['epub', 'pdf', 'fb2']);
++const ALLOWED_FORMATS = new Set(['epub', 'pdf', 'fb2', 'cbz']);
+ 
+ interface FilepathLookupResponse {
+   err?: string;
+diff --git a/app/src/libs/myBooksEmbedImport.ts b/app/src/libs/myBooksEmbedImport.ts
+index 83db488..fa8ec3a 100644
+--- a/app/src/libs/myBooksEmbedImport.ts
++++ b/app/src/libs/myBooksEmbedImport.ts
+@@ -13,6 +13,7 @@ const EMBED_FORMATS: Record<string, BookFormat> = {
+   epub: 'EPUB',
+   pdf: 'PDF',
+   fb2: 'FB2',
++  cbz: 'CBZ',
+ };
+ 
+ export const resolveEmbedFormat = (format?: string | null): BookFormat | undefined =>

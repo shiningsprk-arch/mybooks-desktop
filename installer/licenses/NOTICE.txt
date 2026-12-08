@@ -36,3 +36,14 @@ MyBooks Desktop — 第三方组件与许可说明
 5. Python 运行时与依赖（PyInstaller 收集）
    - 各依赖许可见其发行包；主要依赖（tornado、SQLAlchemy、Pillow、
      lxml、PyMuPDF、opencc、pypinyin、watchdog 等）均为宽松/兼容许可。
+
+6. MyReader（PoxenStudio/myreader，内嵌静态 Web 阅读器）
+   - 主页：https://github.com/PoxenStudio/myreader
+   - 源码：https://github.com/PoxenStudio/myreader/tree/968cc685593c2d51a357943aab84f0de0b40bb4f
+   - 许可：AGPL-3.0（全文见 licenses/MYREADER-AGPL-3.0.txt）
+   - 说明：安装包内是 commit 968cc68（原 v0.10.0 分支起点；构建固定到该
+     完整 SHA，不跟随可变分支）的**静态导出产物**
+     （HTML/JS/CSS，不含 Node 运行时），由后端内置的 Tornado 静态服务器
+     在 127.0.0.1 上托管；构建时的少量静态导出补丁（构建脚本
+     tools/myreader_static/patches/）不改变 Reader 功能语义。MyReader
+     与本仓同为 AGPL-3.0，源码获取地址以上述上游仓库为准。

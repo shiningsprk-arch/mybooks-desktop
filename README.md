@@ -281,10 +281,11 @@ Tauri 壳 → 拉起 PyInstaller backend → WebView2 打开本机 webserver。
 ### 目录
 
 ```
-backend/            PyInstaller 入口（mybooks_backend.py + desktop_env.py）
+backend/            PyInstaller 入口（mybooks_backend.py + desktop_env.py + myreader_static_server.py）
 installer/          backend.spec / mybooks-desktop.iss / fetch_vendor.ps1 / licenses
 desktop/            Tauri 2 壳（Rust）+ 首启向导页（纯 HTML，无前端构建）
-tools/build_backend.py   构建 backend onedir + 生成 calibre 插件 zip
+tools/build_myreader_static.py  MyReader 静态导出（patch overlay，产物 build/myreader-static）
+tools/build_backend.py   构建 backend onedir + 生成 calibre 插件 zip（含 myreader-static）
 tools/stage_release.py   组装 Inno 输入目录
 .github/workflows/build-windows.yml   CI 全流程出包
 ```
@@ -302,8 +303,9 @@ tools/stage_release.py   组装 Inno 输入目录
   mybooks 的安装页/设置页会整份重写 `auto.py`，路径键放 `manual.py` 才不会被抹掉；
   启动器还会在 import webserver 前把 `auto`/`manual` 按路径预装进 `sys.modules`，
   避免系统里恰好存在的 `/data/books/settings`（Windows 上 `C:\data\...`）串配置。
-  由于 MyReader 未随桌面端分发，`manual.py` 强制 `EPUB_VIEWER=epubjs.html` /
-  `PDF_READER=pdfjs.html`，否则 `/read/<id>` 会 302 到 `/readerx/open` 后 404。
+  桌面端默认使用随包的 MyReader 静态阅读器（`EPUB_VIEWER=PDF_READER=MyReader`）；
+  静态产物缺失或静态服务器启动失败时自动回退 `EPUB_VIEWER=epubjs.html` /
+  `PDF_READER=pdfjs.html`。
 - **上游硬编码路径补丁**（`patch_upstream_paths`，import webserver 后、make_app 前）：
   `resource_service.RESOURCES_DIR`、`cover_background.COVER_BACKGROUND_DIR`、
   `TrashManager.UPLOAD_TRASH_PATH`、`admin.LOG_PATH`、`constants.PROFILE_LOG_PATH`、
@@ -336,13 +338,47 @@ tools/stage_release.py   组装 Inno 输入目录
   `/static/epubreader/*` 被映射到 `app/dist/epubreader/*` 而 404。桌面端把
   `static_url_prefix` 挪到 `/__mybooks_static__/`，`/static/*` 由
   `SpaStaticHandler`（root=app/dist）正确服务。
+- **MyReader 静态阅读器**（`backend/myreader_static_server.py`）：安装包内是
+  MyReader v0.10.0 的 `next build` 静态导出（`output: 'export'`，无 Node 运行时），
+  由独立 Tornado 线程托管默认 `127.0.0.1:9100`（`MYBOOKS_READER_PORT` 可改，
+  占用时自动换空闲端口）。MyBooks `SpaStaticHandler` 把 `/readerx/*` 302 到该端口；
+  非 MyReader 路径（`/book/*`、`/api/*`、`/get/*`、`/opds*` 等）反代回 MyBooks。
+  `/api/mybooks/*` 兼容层补齐静态导出缺失的 Next API：whoami/local-file(HEAD+Range,
+  epub/pdf/fb2/cbz)/proxy/cover/avatar/site-dict/mydict/baike/download/client-log。
+  `runtime-config.js` 由静态构建生成并实际加载，`apiBaseUrl`/`nodeBaseUrl` 为空串
+  （同源 `/api`），不会回退到 web.mybooks.top/node.mybooks.top；`/reader?ids=` 由
+  `ReaderAccessGuard` 做 whoami 门禁（app-router 页面同样生效）。
+  `/mydict/*` 是安全边界：Host 白名单（默认仅 loopback + 实际端口，
+  `MYBOOKS_READER_ALLOWED_ORIGINS` 可加 LAN / 反代 origin）、Origin/Sec-Fetch-Site 同源、
+  写操作要求 JSON 与 MyBooks 登录（账号须 `canRead && isActive`）、资源响应只回白名单头
+  （不透传 Set-Cookie/ACAO）。LAN / 反代场景下该变量要同时列出阅读器 origin
+  （如 `http://192.168.5.20:9100`）和浏览器可见的 MyBooks origin
+  （如 `http://192.168.5.20:8080`）；后者会映射到内部 MyBooks origin
+  （proxy/download/site-dict）。
+  origin 的 scheme 取 `X-Forwarded-Proto`（TLS 在反代终止）；无端口的 loopback
+  默认端口 origin **不会**隐式放行，反代必须把 `http://host` / `https://host`
+  显式加入 `MYBOOKS_READER_ALLOWED_ORIGINS`，避免 raw client 用 `Host: localhost`
+  绕过监听端口校验。
+  guest/share 访客拒绝字典设置同步（避免共用 999999 文件互读 MyDict token）。
+  Tauri 壳每 5s 读控制端 `/health`：MyBooks 正常但 `reader` 不健康（`reader_port`
+  非空且 probe 失败）时走现有后端重启路径（连续 2 次失败才重启）；静态层缺失时
+  `reader_port` 为 null，不会误判。
+- **MyReader 静态构建**（`tools/build_myreader_static.py`）：对 MyReader 固定
+  commit `968cc685593c2d51a357943aab84f0de0b40bb4f` 应用
+  `tools/myreader_static/patches/*.patch`（`NEXT_OUTPUT_EXPORT`、webpack
+  构建、`/reader?ids=` 路由、runtime-config 生成并加载、CBZ），构建后还原源码；
+  校验 `readerx/open.html`、`reader.html`、`reader.txt`、`_next/static/chunks`、
+  `vendor/pdfjs`、`runtime-config.js`，并拒绝 stale `sw.js`/`swe-worker-*`。
+  产物 `build/myreader-static`（约 50 MB，513 文件），不入库。
 - **calibre 写完 500 重试**：Windows 上 calibre 改 title/authors 前会检查书目录
   文件占用；阅读器/扫描/杀软短暂持有 TXT 句柄时 calibre-server 回 500（响应体
   为空，细节在 `.shim-logs/calibre-server.log`）。`Channel._write_post` 等一拍读
   server 日志，确认 `WinError 32` 后指数退避重试（20s 总 deadline；`/cdb/cmd/add`
   非幂等不重试）。
-- **EPUB 阅读 E2E**：真实 backend + 临时 `/static` 代理验证
-  `/read/1?format=epub` → epubjs iframe 正常渲染正文/目录/封面；无需 Node/MyReader。
+- **EPUB/PDF/FB2/CBZ 阅读 E2E**：真实 frozen backend + 真实 calibre 书库验证
+  `/read/1` → `/readerx/open` → MyReader 静态服务器；`local-file` 对四种格式
+  返回正确 MIME 并支持 HEAD/Range。另用 Playwright（本机 Chromium）跑真实
+  MyReader JS 流程并截图确认四种格式正文渲染（截图不入库）。
 - **重装重置数据**：卸载会保留 `{app}\data` 与 `{app}\library`，升级/重装会沿用
   旧库和 `auto.py`（包括管理员密码）；需要全新初始化时手动删除这两个目录再安装。
 - **阅读链接**：Tauri 注入脚本对 `/read/<id>` 这类后端路由不再走前端 router
@@ -351,8 +387,11 @@ tools/stage_release.py   组装 Inno 输入目录
 ### 构建与打包
 
 ```powershell
+# MyReader 静态导出（首次/上游变更后；需 Node 24 + pnpm 11，产物不入库）
+python tools\build_myreader_static.py --source ..\myreader --out build\myreader-static
+
 # backend（本机冒烟用；正式产物走 CI）
-..\_spike-lib\venv-win\Scripts\python.exe tools\build_backend.py --mybooks ..\mybooks源码\mybooks-latest
+..\_spike-lib\venv-win\Scripts\python.exe tools\build_backend.py --mybooks ..\mybooks源码\mybooks-latest --myreader-static build\myreader-static
 .\dist\mybooks-backend\mybooks-backend.exe --print-layout
 
 # 壳（需要 MSVC Build Tools；本机未装时交给 CI）
@@ -368,11 +407,12 @@ ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-des
   bridge 插件要按磁盘路径读 `server_plugin.py`）；`webserver` 代码进 PYZ、i18n/
   resources/toolbox 数据走 `collect_data_files`；`app/dist` 与 `system-plugins`
   一起落 `_internal`；`excludes=calibre/inotify_simple/pwd`（运行时由 shim 提供）；
-  pyzbar 的 DLL 用 `collect_dynamic_libs` 显式收集。产物约 260 MB。
-- **Tauri 壳**（`desktop/`）：单实例（第二次启动唤起窗口）、托盘（打开/浏览器打开/
-  重启服务/退出）、关闭窗口=收进托盘、5s 健康检查（失败 2 次自动重启 backend；
-  mybooks 安装页完成后的 `os._exit(0)` 也靠它拉起）、首启向导写
-  `%APPDATA%\top.mybooks.desktop\desktop.json`、开机自启用官方 autostart 插件。
+  pyzbar 的 DLL 用 `collect_dynamic_libs` 显式收集。含 MyReader 静态树后产物约 310 MB。
+- **Tauri 壳**（`desktop/`）：单实例（第二次启动唤起窗口）、托盘（左键/双击直接
+  唤起主窗口，右键菜单：打开/浏览器打开/重启服务/退出）、关闭窗口=收进托盘、
+  5s 健康检查（失败 2 次自动重启 backend；mybooks 安装页完成后的 `os._exit(0)`
+  也靠它拉起）、首启向导写 `%APPDATA%\top.mybooks.desktop\desktop.json`、开机自启
+  用官方 autostart 插件。
   backend 拿 `MYBOOKS_PARENT_PID`，每 3s 探活壳进程——壳崩溃后端与 calibre-server
   一起退出，不留孤儿。窗口在 setup 里显式创建（`MYBOOKS_WEBVIEW_DATA_DIR` 可改
   WebView2 用户数据目录，便于受限环境/测试）。
@@ -387,13 +427,15 @@ ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-des
 ### CI（GitHub Actions，安装包只在这里编译）
 
 `.github/workflows/build-windows.yml`（`workflow_dispatch` 或 `v*` tag）：
-checkout 上游 mybooks ref → Python 3.13 + mybooks requirements + requirements-desktop →
-Node 18 `npm ci && npm run build-spa` → `tools/build_backend.py` → Rust + `tauri build
---no-bundle` → `fetch_vendor.ps1` → `tools/make_test_fixture.py`（用解包出的 7.6
-calibredb 现场建 6 本合成书 + 9 个自定义列 + 种子值）→ **`pytest tests`**
-（`SHIM_CALIBRE_BIN` 指向 calibre 7.6，跑完整 shim 矩阵，含 smoke/写 round-trip/
-bridge）→ `stage_release.py` → `choco install innosetup` → ISCC → 上传 artifact。
-缓存 pip/npm/cargo，避免重复解析依赖。
+`myreader-static` job（Node 24 + pnpm 11 + MyReader v0.10.0 + patches）先产出
+`build/myreader-static` artifact；`build` job checkout 上游 mybooks ref → Python
+3.13 + mybooks requirements + requirements-desktop → Node 18 `npm ci && npm run
+build-spa` → 下载 MyReader artifact → `tools/build_backend.py --myreader-static` →
+Rust + `tauri build --no-bundle` → `fetch_vendor.ps1` → `tools/make_test_fixture.py`
+（用解包出的 7.6 calibredb 现场建 6 本合成书 + 9 个自定义列 + 种子值）→
+**`pytest tests`**（`SHIM_CALIBRE_BIN` 指向 calibre 7.6，跑完整 shim 矩阵，含
+smoke/写 round-trip/bridge）→ `stage_release.py` → `choco install innosetup` →
+ISCC → 上传 artifact。缓存 pip/npm/pnpm/cargo，避免重复解析依赖。
 
 **首次全绿（2026-12-05）**：[run 47497316413](https://github.com/shiningsprk-arch/mybooks-desktop/actions/runs/47497316413)
 （19 分钟，含 7.6 测试矩阵与 ISCC），产物

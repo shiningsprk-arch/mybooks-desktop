@@ -1,0 +1,78 @@
+diff --git a/app/src/app/layout.tsx b/app/src/app/layout.tsx
+index d2d4f27..bcd47eb 100644
+--- a/app/src/app/layout.tsx
++++ b/app/src/app/layout.tsx
+@@ -123,11 +123,10 @@ const devHmrPatchScript = `(${patchTauriHmrWebSocket.toString()})(${JSON.stringi
+   process.env['TAURI_DEV_HOST'],
+ )});`;
+ 
+-// `/runtime-config.js` is a dynamic route handler that only exists in the
+-// web/Docker build. The Tauri build is statically exported (`output:
+-// 'export'`), so the file isn't emitted — the request would return the SPA
+-// fallback HTML and crash with `Unexpected token '<'`. All runtime-config
+-// consumers fall back to `NEXT_PUBLIC_*` envs baked at build time on Tauri.
++// `/runtime-config.js` is a dynamic route handler in the web/Docker build and
++// a generated static file in MyBooks-desktop's export. Both must load it
++// before app modules: without it `getBaseUrl()`/`getNodeBaseUrl()` fall back
++// to the hosted SaaS origins instead of the local MyBooks server.
+ const shouldInjectRuntimeConfig = process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'web';
+ 
+ export default function RootLayout({ children }: { children: React.ReactNode }) {
+diff --git a/app/src/pages/_document.tsx b/app/src/pages/_document.tsx
+index 576bc35..5f93017 100644
+--- a/app/src/pages/_document.tsx
++++ b/app/src/pages/_document.tsx
+@@ -1,7 +1,8 @@
+ import { Html, Head, Main, NextScript } from 'next/document';
+ import Script from 'next/script';
+ 
+-// Only the web/Docker build serves `/runtime-config.js`. See app/layout.tsx.
++// Only the web/Docker build serves `/runtime-config.js`; MyBooks-desktop's
++// static export generates the same file at build time. See app/layout.tsx.
+ const shouldInjectRuntimeConfig = process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'web';
+ 
+ export default function Document() {
+diff --git a/app/src/pages/reader/[ids].tsx b/app/src/pages/reader/[ids].tsx
+index 467f02c..016124d 100644
+--- a/app/src/pages/reader/[ids].tsx
++++ b/app/src/pages/reader/[ids].tsx
+@@ -1,3 +1,4 @@
++import type { GetStaticPaths, GetStaticProps } from 'next';
+ import { useRouter } from 'next/router';
+ import { AuthProvider } from '@/context/AuthContext';
+ import { EnvProvider } from '@/context/EnvContext';
+@@ -5,6 +6,18 @@ import { CSPostHogProvider } from '@/context/PHContext';
+ import Reader from '@/app/reader/components/Reader';
+ import { ReaderAccessGuard } from '@/app/reader/components/ReaderAccessGuard';
+ 
++// Static export (MyBooks-desktop) has no rewrites and no server to resolve a
++// dynamic `/reader/<ids>` path at request time. The app always navigates with
++// `/reader?ids=` when NEXT_PUBLIC_STATIC_EMBED is set (see utils/nav.ts), so
++// this page is intentionally not emitted; the Python static server also
++// redirects any `/reader/<ids>` bookmarked from elsewhere to the query form.
++export const getStaticPaths: GetStaticPaths = async () => ({
++  paths: [],
++  fallback: false,
++});
++
++export const getStaticProps: GetStaticProps = async () => ({ props: {} });
++
+ export default function Page() {
+   const router = useRouter();
+   const ids = router.query['ids'] as string;
+diff --git a/app/src/utils/nav.ts b/app/src/utils/nav.ts
+index 04c2fd1..f82927c 100644
+--- a/app/src/utils/nav.ts
++++ b/app/src/utils/nav.ts
+@@ -99,7 +99,10 @@ export const navigateToReader = (
+   navOptions?: { scroll?: boolean },
+ ) => {
+   const ids = bookIds.join(BOOK_IDS_SEPARATOR);
+-  if (isWebAppPlatform() && !isPWA()) {
++  // Static export (MyBooks-desktop) ships no rewrites and no dynamic
++  // `/reader/[ids]` page — the query form is the only entry that exists.
++  const staticEmbed = process.env['NEXT_PUBLIC_STATIC_EMBED'] === 'true';
++  if (isWebAppPlatform() && !isPWA() && !staticEmbed) {
+     router.push(`/reader/${ids}${queryParams ? `?${queryParams}` : ''}`, navOptions);
+   } else {
+     const params = new URLSearchParams(queryParams || '');

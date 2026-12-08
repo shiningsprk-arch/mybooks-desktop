@@ -1,0 +1,103 @@
+diff --git a/app/src/app/reader/components/ReaderAccessGuard.tsx b/app/src/app/reader/components/ReaderAccessGuard.tsx
+index ab9be04..4175a35 100644
+--- a/app/src/app/reader/components/ReaderAccessGuard.tsx
++++ b/app/src/app/reader/components/ReaderAccessGuard.tsx
+@@ -1,7 +1,6 @@
+ 'use client';
+ 
+ import React, { useEffect, useState } from 'react';
+-import { useRouter } from 'next/router';
+ import { IoAlertCircleOutline } from 'react-icons/io5';
+ import { useTranslation } from '@/hooks/useTranslation';
+ import { Card } from '@/components/landing/Card';
+@@ -56,9 +55,15 @@ export const isWhoamiPermitted = (identity: WhoamiResponse): boolean =>
+  */
+ export const ReaderAccessGuard = ({ children }: { children: React.ReactNode }) => {
+   const _ = useTranslation();
+-  const router = useRouter();
+   const [state, setState] = useState<GateState>(isEmbedGateEnabled() ? 'checking' : 'allowed');
+   const [message, setMessage] = useState('');
++  const [nextPath, setNextPath] = useState('/');
++
++  useEffect(() => {
++    // App-router pages have no next/router instance; use the browser location
++    // so the same guard works from both router trees.
++    setNextPath(window.location.pathname + window.location.search);
++  }, []);
+ 
+   useEffect(() => {
+     if (!isEmbedGateEnabled()) return;
+@@ -98,7 +103,7 @@ export const ReaderAccessGuard = ({ children }: { children: React.ReactNode }) =
+     );
+   }
+ 
+-  const loginUrl = `/login/?next=${encodeURIComponent(router.asPath || '/')}`;
++  const loginUrl = `/login/?next=${encodeURIComponent(nextPath || '/')}`;
+   return (
+     <main className='bg-base-200 flex min-h-dvh flex-col items-center justify-center p-4 sm:p-8'>
+       <Card>
+diff --git a/app/src/app/reader/page.tsx b/app/src/app/reader/page.tsx
+index bd47f89..0fa3e9f 100644
+--- a/app/src/app/reader/page.tsx
++++ b/app/src/app/reader/page.tsx
+@@ -13,8 +13,11 @@ import { useSettingsStore } from '@/store/settingsStore';
+ import { checkForAppUpdates, checkAppReleaseNotes } from '@/helpers/updater';
+ import { tauriHandleSetAlwaysOnTop } from '@/utils/window';
+ import Reader from './components/Reader';
++import { ReaderAccessGuard } from './components/ReaderAccessGuard';
+ 
+-// This is only used for the Tauri app in the app router
++// This is used by the Tauri app and by the MyBooks static embed. The guard is
++// a no-op outside the embedded web deployment, and enforces whoami for the
++// exported `/reader?ids=` route (which has no pages-router counterpart).
+ export default function Page() {
+   const _ = useTranslation();
+   const { appService } = useEnv();
+@@ -42,5 +45,9 @@ export default function Page() {
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [appService?.hasUpdater, settings.autoCheckUpdates]);
+ 
+-  return <Reader />;
++  return (
++    <ReaderAccessGuard>
++      <Reader />
++    </ReaderAccessGuard>
++  );
+ }
+diff --git a/app/src/services/environment.ts b/app/src/services/environment.ts
+index eaf50e0..277896a 100644
+--- a/app/src/services/environment.ts
++++ b/app/src/services/environment.ts
+@@ -20,7 +20,9 @@ export const getBaseUrl = () =>
+   process.env['NEXT_PUBLIC_API_BASE_URL'] ??
+   MYBOOKS_WEB_BASE_URL;
+ export const getNodeBaseUrl = () =>
+-  process.env['NEXT_PUBLIC_NODE_BASE_URL'] ?? MYBOOKS_NODE_BASE_URL;
++  getRuntimeConfig()?.nodeBaseUrl ??
++  process.env['NEXT_PUBLIC_NODE_BASE_URL'] ??
++  MYBOOKS_NODE_BASE_URL;
+ 
+ export const isMacPlatform = () =>
+   typeof window !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+diff --git a/app/src/services/runtimeConfig.ts b/app/src/services/runtimeConfig.ts
+index 17c0745..12cf237 100644
+--- a/app/src/services/runtimeConfig.ts
++++ b/app/src/services/runtimeConfig.ts
+@@ -2,6 +2,7 @@ export interface MyBooksRuntimeConfig {
+   supabaseUrl?: string;
+   supabaseAnonKey?: string;
+   apiBaseUrl?: string;
++  nodeBaseUrl?: string;
+   objectStorageType?: string;
+   storageFixedQuota?: number;
+ }
+@@ -27,6 +28,9 @@ export const getServerRuntimeConfig = (): MyBooksRuntimeConfig => ({
+     process.env['API_BASE_URL'] ??
+     process.env['NEXT_PUBLIC_API_BASE_URL'] ??
+     process.env['SITE_URL'],
++  nodeBaseUrl:
++    process.env['NODE_BASE_URL'] ??
++    process.env['NEXT_PUBLIC_NODE_BASE_URL'],
+   // These were previously baked as NEXT_PUBLIC_* build args; now read from runtime env so
+   // the published image can be configured without rebuilding.
+   objectStorageType:
