@@ -114,6 +114,37 @@ def test_resolve_layout_defaults_to_install_dirs(tmp_path):
     assert layout.data_dir == os.path.abspath(os.path.join(app, "data"))
 
 
+def test_patch_cover_font_binds_runtime_default(tmp_path):
+    """generate_cover 的 font_path 是 def 时绑定的：必须换掉类方法默认值。"""
+    import types
+
+    font = tmp_path / "HuiwenZhengKai.ttf"
+    font.write_bytes(b"stub")
+    docker_font = "/var/www/mybooks/app/dist/static/epubreader/assets/font/HuiwenZhengKai.ttf"
+
+    class FakeGenerator:
+        @classmethod
+        def generate_cover(cls, title, author, width=1200, height=1600,
+                           font_path=docker_font, bk_img_path=None,
+                           no_graident=False, debug=False, use_library=True):
+            return font_path
+
+    module = types.SimpleNamespace(
+        ImageGenerator=FakeGenerator, DEFAULT_FONT_PATH=docker_font)
+    assert desktop_env.patch_cover_font(module, str(font)) is True
+    assert FakeGenerator.generate_cover("t", "a") == str(font)
+    assert FakeGenerator.generate_cover("t", "a", 64, 64) == str(font)
+    assert FakeGenerator.generate_cover("t", "a", font_path="custom.ttf") == "custom.ttf"
+    # 幂等：重复调用不叠加包装层
+    assert desktop_env.patch_cover_font(module, str(font)) is True
+    assert FakeGenerator.generate_cover("t", "a") == str(font)
+    # 字体缺失时不改默认值（仍然能正常出封面，只是退回内置字体）
+    assert desktop_env.patch_cover_font(
+        types.SimpleNamespace(ImageGenerator=type("G", (), {
+            "generate_cover": classmethod(lambda cls, *a, **k: k.get("font_path"))})),
+        str(tmp_path / "missing.ttf")) is False
+
+
 def test_default_dirs_follow_install_dir():
     app = r"C:\mb-short-app"
     assert desktop_env.default_data_dir({}, app_dir=app) == os.path.abspath(

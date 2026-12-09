@@ -583,6 +583,31 @@ def spa_fallback_allowed(path: str) -> bool:
     return clean.split("/", 1)[0].lower() not in SPA_FALLBACK_EXCLUDE
 
 
+def patch_cover_font(image_generator, font_path: str) -> bool:
+    """让 generate_cover 默认使用随包字体。
+
+    上游 ``generate_cover(..., font_path=DEFAULT_FONT_PATH)`` 的默认值在 def
+    时已绑定为 Docker 路径，运行期改模块常量不生效：字体文件找不到会退化成
+    ``ImageFont.load_default()``（约 10px 位图字体），封面标题因此很小。
+    这里替换类方法本身，显式传 font_path 的调用方仍以自己为准。
+    """
+    if not font_path or not os.path.isfile(font_path):
+        return False
+    cls = image_generator.ImageGenerator
+    if getattr(cls, "_mybooks_cover_font", False):
+        return True
+    original = cls.generate_cover.__func__
+
+    def generate_cover(cls_, title, author, *args, **kwargs):
+        kwargs.setdefault("font_path", font_path)
+        return original(cls_, title, author, *args, **kwargs)
+
+    cls.generate_cover = classmethod(generate_cover)
+    cls._mybooks_cover_font = True
+    image_generator.DEFAULT_FONT_PATH = font_path
+    return True
+
+
 def patch_upstream_paths(layout: Layout, reader_port: int = None,
                          reader_server=None, tls_manager=None) -> None:
     """把上游写死在 Docker 布局（/data/...）上的模块常量改到桌面数据目录。
@@ -639,8 +664,7 @@ def patch_upstream_paths(layout: Layout, reader_port: int = None,
         from webserver.base import image_generator
         font = os.path.join(layout.html_dir, "static", "epubreader",
                             "assets", "font", "HuiwenZhengKai.ttf")
-        if os.path.isfile(font):
-            image_generator.DEFAULT_FONT_PATH = font
+        patch_cover_font(image_generator, font)
     except Exception:
         pass
 
