@@ -52,14 +52,19 @@ def main(argv=None) -> int:
     _require(shell, "Tauri 壳")
     _require(os.path.join(backend, "mybooks-backend.exe"), "backend")
     reader_root = os.path.join(backend, "_internal", "myreader-static")
-    for rel, label in (
-            ("readerx/open.html", "MyReader readerx"),
-            ("reader.html", "MyReader reader.html"),
-            ("reader.txt", "MyReader RSC reader.txt"),
-            ("runtime-config.js", "MyReader runtime-config"),
-            ("_next/static/chunks", "MyReader _next chunks"),
-            ("vendor/pdfjs/pdf.min.mjs", "MyReader pdfjs vendor")):
-        _require(os.path.join(reader_root, rel), label)
+    for base, rel, label in (
+            (reader_root, "readerx/open.html", "MyReader readerx"),
+            (reader_root, "reader.html", "MyReader reader.html"),
+            (reader_root, "reader.txt", "MyReader RSC reader.txt"),
+            (reader_root, "runtime-config.js", "MyReader runtime-config"),
+            (reader_root, "_next/static/chunks", "MyReader _next chunks"),
+            (reader_root, "vendor/pdfjs/pdf.min.mjs", "MyReader pdfjs vendor"),
+            (os.path.join(backend, "_internal"),
+             "webserver/epub_to_audio/main.py", "epub_to_audiobook"),
+            (os.path.join(backend, "_internal"),
+             "webserver/epub_to_audio/audiobook_generator/__init__.py",
+             "epub_to_audiobook generator")):
+        _require(os.path.join(base, rel), label)
     for dirpath, _dirnames, filenames in os.walk(reader_root):
         if "sw.js" in filenames or "sw.js.map" in filenames:
             raise SystemExit("MyReader 静态产物含 stale sw.js：%s" %
@@ -70,6 +75,8 @@ def main(argv=None) -> int:
                                  os.path.join(dirpath, name))
     _require(os.path.join(vendor, "calibre", "calibre-server.exe"), "calibre")
     _require(os.path.join(vendor, "ffmpeg", "ffmpeg.exe"), "ffmpeg")
+    _require(os.path.join(vendor, "ffmpeg", "ffprobe.exe"),
+             "ffprobe（有声书合并）")
 
     if os.path.isdir(stage):
         shutil.rmtree(stage)

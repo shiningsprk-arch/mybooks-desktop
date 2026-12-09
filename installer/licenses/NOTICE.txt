@@ -12,10 +12,11 @@ MyBooks Desktop — 第三方组件与许可说明
      按 GPL-3.0 要求提供对应版本源码获取地址（见
      licenses/THIRD-PARTY-SOURCES.txt）。
 
-2. FFmpeg（gyan.dev essentials 构建）
+2. FFmpeg（gyan.dev essentials 构建，含 ffmpeg.exe/ffprobe.exe）
    - 许可：GPL-3.0-or-later
-   - 说明：仅用于 WMA -> MP3 转码，以独立进程调用；许可与来源见
-     licenses/ 内 FFMPEG-* 与 THIRD-PARTY-SOURCES.txt。
+   - 说明：用于音频转码与有声音频合并（WMA→MP3、Edge TTS 分片合并），
+     以独立进程调用；许可与来源见 licenses/ 内 FFMPEG-* 与
+     THIRD-PARTY-SOURCES.txt。
 
 3. MyBooks（PoxenStudio/mybooks）
    - 许可：BSD-2-Clause
@@ -47,3 +48,27 @@ MyBooks Desktop — 第三方组件与许可说明
      在 127.0.0.1 上托管；构建时的少量静态导出补丁（构建脚本
      tools/myreader_static/patches/）不改变 Reader 功能语义。MyReader
      与本仓同为 AGPL-3.0，源码获取地址以上述上游仓库为准。
+
+7. edge-tts（PoxenStudio/edge-tts，Edge 在线朗读）
+   - 主页：https://github.com/PoxenStudio/edge-tts
+   - 版本/源码：PoxenStudio/mybooks 的 submodule third-party/edge-tts
+     @ e990c94c3189e9f6038959ec7c94c83a9f7c7845
+   - 许可：GPL-3.0（全文见 licenses/GPL-3.0.txt）
+   - 说明：作为独立 Python 包安装进 backend，仅通过其公开 API 调用
+     Microsoft Edge 在线语音；本仓未修改其源码，也未把其代码并入
+     mybooks-desktop 源码。
+
+8. epub_to_audiobook（HorkyChen/epub_to_audiobook，EPUB/TXT→有声书）
+   - 主页：https://github.com/HorkyChen/epub_to_audiobook
+   - 版本/源码：PoxenStudio/mybooks 的 submodule webserver/epub_to_audio
+     @ 8ca3bc4f3275e1be752bf2c2099276a6c871300a
+   - 许可：MIT（全文见 licenses/EPUB-TO-AUDIOBOOK-MIT.txt）
+   - 说明：以源码形式随 backend 分发，由独立 worker 子进程调用；本仓未
+     修改其源码。TXT 书由 calibre ebook-convert 先转成临时 EPUB 再交给
+     该工具。
+
+9. cryptography（HTTPS 自签证书生成）
+   - 主页：https://github.com/pyca/cryptography
+   - 许可：Apache-2.0 OR BSD-3-Clause
+   - 说明：仅在启用 HTTPS 且证书缺失时生成自签证书；用户上传正式证书后
+     不再需要生成。

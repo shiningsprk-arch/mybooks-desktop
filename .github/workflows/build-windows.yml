@@ -102,6 +102,12 @@ jobs:
           path: .upstream/mybooks
           fetch-depth: 1
 
+      - name: Init audio submodules
+        working-directory: .upstream/mybooks
+        # 只拉 HTTPS 的两个；third-party/epub.js 与 extensions 用 SSH URL，CI 无密钥。
+        run: |
+          git submodule update --init third-party/edge-tts webserver/epub_to_audio
+
       - name: Setup Python 3.13
         uses: actions/setup-python@v5
         with:
@@ -131,7 +137,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r .upstream/mybooks/requirements.txt
           python -m pip install -r requirements-desktop.txt
+          python -m pip install .upstream/mybooks/third-party/edge-tts
           python -m pip install "pyinstaller>=6.10"
+          python -c "import edge_tts, pydub, ebooklib, sentencex; print('audio deps ok')"
 
       - name: Build frontend (Nuxt 2 SPA)
         working-directory: .upstream/mybooks/app
@@ -150,10 +158,21 @@ jobs:
       - name: Verify MyReader static artifact
         shell: pwsh
         run: |
-          $open = "build/myreader-static/readerx/open.html"
-          if (-not (Test-Path $open)) {
-            throw "MyReader static artifact is missing $open"
+          $required = @(
+            "readerx/open.html",
+            "reader.html",
+            "reader.txt",
+            "runtime-config.js",
+            "_next/static/chunks",
+            "vendor/pdfjs/pdf.min.mjs"
+          )
+          foreach ($rel in $required) {
+            $path = Join-Path "build/myreader-static" $rel
+            if (-not (Test-Path $path)) { throw "MyReader static artifact is missing $path" }
           }
+          $stale = Get-ChildItem -Path "build/myreader-static" -Recurse -File |
+            Where-Object { $_.Name -eq "sw.js" -or $_.Name -like "swe-worker-*" }
+          if ($stale) { throw "MyReader static artifact contains stale service worker files" }
 
       - name: Build backend (PyInstaller onedir)
         run: >

@@ -13,12 +13,12 @@
   _internal/app/dist/         前端静态文件（缺省回退 webserver/resources）
   _internal/system-plugins/   cbz/djvu/uvz calibre 插件 zip
 """
+import importlib.util
 import os
 import sys
 
 from PyInstaller.utils.hooks import (collect_data_files, collect_dynamic_libs,
                                      collect_submodules)
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))  # mybooks-desktop
 CLONE = os.environ.get("MYBOOKS_CLONE") or os.path.join(
     os.path.dirname(ROOT), "mybooks源码", "mybooks-latest")
@@ -41,11 +41,18 @@ def add_tree(datas, src, dest):
     for dirpath, dirnames, filenames in os.walk(src):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
-            if name.endswith(SKIP_SUFFIXES):
+            if name == ".git" or name.endswith(SKIP_SUFFIXES):
                 continue
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, src)
             datas.append((full, os.path.join(dest, os.path.dirname(rel))))
+
+
+def module_available(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 datas = []
@@ -55,17 +62,54 @@ add_tree(datas, SYSTEM_PLUGINS, "system-plugins")
 # MyReader 静态导出（readerx/open.html + _next/static）；缺省不打包，
 # tools/build_backend.py 会强制要求发布构建传入 --myreader-static。
 add_tree(datas, MYREADER_STATIC, "myreader-static")
+
+# EPUB→有声书：上游以 git submodule 存放（MIT），worker 子进程用 runpy 从
+# 源码目录加载 audiobook_generator，所以 .py 也必须作为数据文件随包。
+EPUB_TO_AUDIO = os.path.join(CLONE, "webserver", "epub_to_audio")
+if not os.path.isfile(os.path.join(EPUB_TO_AUDIO, "main.py")):
+    raise SystemExit(
+        "webserver/epub_to_audio 子模块未初始化："
+        "git submodule update --init webserver/epub_to_audio")
+epub_datas = []
+add_tree(epub_datas, EPUB_TO_AUDIO, "webserver/epub_to_audio")
+
 webserver_datas = collect_data_files("webserver")
 if not webserver_datas:
     raise SystemExit("collect_data_files('webserver') 为空：CLONE=%r 不对？" % CLONE)
+# collect_data_files 已收过 epub_to_audio 的非 .py 文件；去掉重复目标。
+webserver_datas = [
+    (src, dest) for src, dest in webserver_datas
+    if not (dest or "").replace("\\", "/").startswith("webserver/epub_to_audio")
+]
 datas += webserver_datas
+datas += epub_datas
 
-hiddenimports = collect_submodules("webserver")
+# Edge TTS 由 third-party/edge-tts 子模块安装（GPL-3.0，独立包）；缺依赖时
+# 直接失败，避免发布出“朗读按钮 500”的安装包。
+if not module_available("edge_tts"):
+    raise SystemExit(
+        "edge_tts 未安装：pip install <mybooks>/third-party/edge-tts")
+edge_datas = collect_data_files("edge_tts")
+datas += edge_datas
+for pkg in ("sentencex", "ebooklib", "mutagen"):
+    if module_available(pkg):
+        datas += collect_data_files(pkg)
+
+hiddenimports = [
+    name for name in collect_submodules("webserver")
+    if not name.startswith("webserver.test")
+]
 hiddenimports += collect_submodules("social_core.backends")
+hiddenimports += collect_submodules("edge_tts")
 hiddenimports += [
     "social_tornado",
     "sqlalchemy.dialects.sqlite",
     "sqlalchemy.dialects.mysql",
+    # 桌面端自有模块（部分只在函数内 import，显式列出更稳）
+    "desktop_env",
+    "desktop_tls",
+    "desktop_audio",
+    "myreader_static_server",
     # watchdog 运行时按平台动态选 observer
     "watchdog.observers.read_directory_changes",
     "watchdog.observers.polling",
@@ -76,11 +120,32 @@ hiddenimports += [
     "opencc",
     "mcp",
     "jieba",
+    # 桌面端 HTTPS 自签证书（desktop_tls 内延迟 import）。
+    "cryptography",
+    "cryptography.x509",
+    "cryptography.hazmat.primitives.asymmetric.rsa",
+    "psutil",
+    # epub_to_audiobook 在 runpy 里加载，PyInstaller 静态分析看不到这些导入。
+    "pydub",
+    "pydub.utils",
+    "ebooklib",
+    "mutagen",
+    "sentencex",
+    "bs4",
+    "requests",
 ]
+if module_available("audioop"):
+    hiddenimports.append("audioop")
 
 # calibre 必须来自 _internal/shim（运行时 sys.path 优先），不能把 pip 里同名的
 # inotify_simple 打进包（Windows 上 import 会失败且会遮住 shim 实现）。
-excludes = ["calibre", "inotify_simple", "pwd", "tkinter", "PyQt5", "PySide2"]
+# webserver/test 里有 torch/vllm 探测脚本，绝不能进发布包。
+excludes = [
+    "calibre", "inotify_simple", "pwd", "tkinter", "PyQt5", "PySide2",
+    "webserver.test", "torch", "torchvision", "torchaudio",
+    "sentence_transformers", "accelerate", "transformers", "vllm",
+    "pandas", "scipy", "sklearn", "matplotlib", "numba",
+]
 
 # pyzbar 的 libzbar-64.dll / libiconv.dll 在 wheel 包目录里，ctypes 运行时按
 # 包相对路径加载；PyInstaller 不会自动收（hook 只认系统 DLL），必须显式收集。

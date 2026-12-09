@@ -60,6 +60,11 @@ def verify(dist_root: str, require_myreader: bool = True) -> None:
         os.path.join(internal, "webserver", "i18n"): "webserver i18n",
         os.path.join(internal, "webserver", "resources"): "webserver resources",
         os.path.join(internal, "system-plugins"): "calibre plugin zips",
+        os.path.join(internal, "webserver", "epub_to_audio", "main.py"):
+            "epub_to_audiobook main.py",
+        os.path.join(internal, "webserver", "epub_to_audio",
+                     "audiobook_generator", "__init__.py"):
+            "epub_to_audiobook generator",
     }
     if require_myreader:
         reader_root = os.path.join(internal, "myreader-static")

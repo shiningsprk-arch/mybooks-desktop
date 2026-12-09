@@ -15,14 +15,17 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Manager, Url, Wry};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+// wry 的 WebView2 默认参数；additional_browser_args 会整体替换默认值，必须显式带上。
+const WEBVIEW_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --ignore-certificate-errors";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +36,15 @@ struct DesktopConfig {
     port: u16,
     #[serde(default)]
     autostart: bool,
+    /// 绑定 0.0.0.0，允许局域网访问（HTTP/HTTPS 跟随 https 开关）。
+    #[serde(default)]
+    lan: bool,
+    /// 全站 HTTPS；证书取 data/ssl/ssl.crt|key，缺失时后端自动生成自签证书。
+    #[serde(default)]
+    https: bool,
+    /// 常驻：阻止系统休眠（网络/转换任务不中断）。
+    #[serde(default)]
+    prevent_sleep: bool,
 }
 
 fn default_port() -> u16 {
@@ -42,6 +54,7 @@ fn default_port() -> u16 {
 struct BackendProc {
     child: Child,
     port: u16,
+    reader_port: u16,
     control_port: u16,
     token: String,
 }
@@ -53,6 +66,7 @@ struct AppState {
     last_error: Mutex<Option<String>>,
     starting: AtomicBool,
     quitting: AtomicBool,
+    reader_seq: AtomicUsize,
 }
 
 /// 安装根目录：壳 exe 所在目录（`<app>\MyBooks.exe`）。
@@ -112,6 +126,9 @@ fn load_config(app: &AppHandle) -> Result<Option<DesktopConfig>, String> {
         library: default_library(),
         port: default_port(),
         autostart: false,
+        lan: false,
+        https: false,
+        prevent_sleep: false,
     });
     if let Ok(v) = std::env::var("MYBOOKS_DATA_DIR") {
         if !v.trim().is_empty() {
@@ -168,6 +185,7 @@ struct HealthTarget {
     port: u16,
     control_port: u16,
     token: String,
+    tls: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -178,17 +196,35 @@ enum Health {
     Down,
 }
 
-fn http_ok(port: u16) -> bool {
+fn http_ok(port: u16, tls: bool) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.write_all(
-        b"GET /api/startup/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    );
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = b"GET /api/startup/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let mut buf = [0u8; 32];
-    matches!(stream.read(&mut buf), Ok(n) if n >= 3 && buf.starts_with(b"HTT"))
+    if tls {
+        // 本机自签证书是桌面端默认形态；这个探针只连 127.0.0.1，不承载用户数据。
+        let Ok(connector) = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+        else {
+            return false;
+        };
+        let Ok(mut tls_stream) = connector.connect("127.0.0.1", stream) else {
+            return false;
+        };
+        if tls_stream.write_all(req).is_err() {
+            return false;
+        }
+        matches!(tls_stream.read(&mut buf), Ok(n) if n >= 3 && buf.starts_with(b"HTT"))
+    } else {
+        if stream.write_all(req).is_err() {
+            return false;
+        }
+        matches!(stream.read(&mut buf), Ok(n) if n >= 3 && buf.starts_with(b"HTT"))
+    }
 }
 
 /// Read the backend control server's `/health` JSON (token-authenticated).
@@ -231,7 +267,7 @@ fn backend_health(target: &HealthTarget) -> Health {
     }
     // The control thread is unreachable. Fall back to the MyBooks probe so a
     // transient control-endpoint hiccup does not restart a healthy backend.
-    if http_ok(target.port) {
+    if http_ok(target.port, target.tls) {
         Health::Ok
     } else {
         Health::Down
@@ -254,9 +290,15 @@ fn spawn_backend(cfg: &DesktopConfig) -> Result<BackendProc, String> {
     let mut cmd = Command::new(&exe);
     cmd.arg("--port")
         .arg(cfg.port.to_string())
+        .arg("--host")
+        .arg(if cfg.lan { "0.0.0.0" } else { "127.0.0.1" })
         .env("MYBOOKS_DATA_DIR", &cfg.data_dir)
         .env("MYBOOKS_LIBRARY", &cfg.library)
         .env("MYBOOKS_PARENT_PID", std::process::id().to_string())
+        .env(
+            "MYBOOKS_TLS",
+            if cfg.https { "1" } else { "0" },
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
@@ -289,9 +331,14 @@ fn spawn_backend(cfg: &DesktopConfig) -> Result<BackendProc, String> {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let reader_port = value
+                        .get("reader_port")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0) as u16;
                     return Ok(BackendProc {
                         child,
                         port: port as u16,
+                        reader_port,
                         control_port,
                         token,
                     });
@@ -336,13 +383,139 @@ fn stop_backend(proc_: &mut BackendProc) {
     let _ = proc_.child.wait();
 }
 
+fn backend_scheme(app: &AppHandle) -> &'static str {
+    let https = app
+        .state::<AppState>()
+        .cfg
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.https)
+        .unwrap_or(false);
+    if https { "https" } else { "http" }
+}
+
 fn navigate_to_backend(app: &AppHandle, port: u16) {
+    let scheme = backend_scheme(app);
     if let Some(window) = app.get_webview_window("main") {
-        if let Ok(url) = Url::parse(&format!("http://127.0.0.1:{port}/")) {
+        if let Ok(url) = Url::parse(&format!("{scheme}://127.0.0.1:{port}/")) {
             let _ = window.navigate(url);
         }
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+/// 书籍阅读请求走独立窗口：主界面保留在书库/详情页，用户可反复开多本。
+fn is_reader_path(path: &str) -> bool {
+    path == "/read"
+        || path.starts_with("/read/")
+        || path == "/readerx"
+        || path.starts_with("/readerx/")
+        || path == "/reader"
+        || path.starts_with("/reader/")
+}
+
+fn is_reader_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let local = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+    local && is_reader_path(url.path())
+}
+
+/// 主窗口只允许加载 Tauri 自身页面和当前后端的两个端口；其他 loopback 端口
+/// 交给系统浏览器，避免本地服务页面拿到主窗口的 remote ACL。
+fn is_allowed_main_url(app: &AppHandle, url: &Url) -> bool {
+    if url.scheme() == "tauri" {
+        return true;
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == "tauri.localhost" {
+        return true;
+    }
+    let local = host == "127.0.0.1" || host == "localhost" || host == "::1";
+    if !local {
+        return false;
+    }
+    let port = url.port_or_known_default();
+    let state = app.state::<AppState>();
+    let guard = state.backend.lock().unwrap();
+    if let Some(backend) = guard.as_ref() {
+        if port == Some(backend.port) {
+            return true;
+        }
+        if backend.reader_port != 0 && port == Some(backend.reader_port) {
+            return true;
+        }
+    }
+    false
+}
+
+fn close_reader_windows(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("reader-") {
+            let _ = window.close();
+        }
+    }
+}
+
+fn webview_data_dir() -> Option<PathBuf> {
+    std::env::var("MYBOOKS_WEBVIEW_DATA_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn open_reader_window(app: &AppHandle, url: Url) {
+    let state = app.state::<AppState>();
+    let seq = state.reader_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let label = format!("reader-{seq}");
+    // 阅读器窗口同样允许本机自签证书（HTTPS 模式），外链一律交给系统浏览器。
+    let nav_app = app.clone();
+    let nav_label = label.clone();
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        &label,
+        tauri::WebviewUrl::External(url),
+    )
+    .title("MyBooks 阅读器")
+    .inner_size(1180.0, 860.0)
+    .min_inner_size(720.0, 560.0)
+    .center()
+    .additional_browser_args(WEBVIEW_ARGS)
+    .on_new_window(move |url, _features| {
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let internal = host == "127.0.0.1" || host == "localhost" || url.scheme() == "tauri";
+        if internal {
+            if let Some(win) = nav_app.get_webview_window(&nav_label) {
+                let _ = win.navigate(url.clone());
+                let _ = win.set_focus();
+            }
+        } else {
+            open_external_url(url.as_str());
+        }
+        tauri::webview::NewWindowResponse::Deny
+    })
+    .on_navigation(move |url| {
+        let scheme = url.scheme();
+        if scheme == "http" || scheme == "https" {
+            let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+            if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+                open_external_url(url.as_str());
+                return false;
+            }
+        }
+        true
+    });
+    if let Some(dir) = webview_data_dir() {
+        builder = builder.data_directory(dir);
+    }
+    match builder.build() {
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        Err(err) => eprintln!("[reader] 打开阅读窗口失败: {err}"),
     }
 }
 
@@ -359,8 +532,11 @@ fn start_backend_blocking(app: &AppHandle) -> Result<u16, String> {
             .clone()
             .ok_or_else(|| "尚未完成首启设置".to_string())?;
         {
-            let mut guard = state.backend.lock().unwrap();
-            if let Some(mut old) = guard.take() {
+            let old = state.backend.lock().unwrap().take();
+            if let Some(mut old) = old {
+                // 阅读器窗口依赖旧后端端口/会话；重启前后统一关闭，避免留下断连窗口。
+                // 先释放 backend 锁：window.close 会回主线程，主线程导航时也要拿这把锁。
+                close_reader_windows(app);
                 stop_backend(&mut old);
             }
         }
@@ -398,10 +574,18 @@ fn start_monitor(app: AppHandle) {
             if state.quitting.load(Ordering::SeqCst) {
                 return;
             }
+            let tls = state
+                .cfg
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.https)
+                .unwrap_or(false);
             let target = state.backend.lock().unwrap().as_ref().map(|b| HealthTarget {
                 port: b.port,
                 control_port: b.control_port,
                 token: b.token.clone(),
+                tls,
             });
             let health = match &target {
                 Some(target) => backend_health(target),
@@ -457,9 +641,13 @@ fn open_in_browser(app: &AppHandle) {
         .as_ref()
         .map(|b| b.port);
     if let Some(port) = port {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", &format!("http://127.0.0.1:{port}/")])
-            .status();
+        let url = format!("{}://127.0.0.1:{port}/", backend_scheme(app));
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 
@@ -483,18 +671,114 @@ fn open_external_url(url: &str) {
 fn quit_app(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.quitting.store(true, Ordering::SeqCst);
+    PREVENT_SLEEP.store(false, Ordering::SeqCst);
     if let Some(mut backend) = state.backend.lock().unwrap().take() {
         stop_backend(&mut backend);
     }
     app.exit(0);
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+// ---------------- 常驻：阻止系统休眠 ----------------
+
+static PREVENT_SLEEP: AtomicBool = AtomicBool::new(false);
+static SLEEP_KEEPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn apply_prevent_sleep(enable: bool) {
+    PREVENT_SLEEP.store(enable, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        if !SLEEP_KEEPER_STARTED.swap(true, Ordering::SeqCst) {
+            // 单线程常驻：flag=false 时释放 ES_CONTINUOUS，重新开启无需再起线程。
+            std::thread::spawn(|| {
+                use winapi::um::winbase::SetThreadExecutionState;
+                use winapi::um::winnt::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+                loop {
+                    if PREVENT_SLEEP.load(Ordering::SeqCst) {
+                        unsafe {
+                            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                        }
+                    } else {
+                        unsafe {
+                            SetThreadExecutionState(ES_CONTINUOUS);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+    }
+}
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let cfg = app.state::<AppState>().cfg.lock().unwrap().clone();
+    let flag = |f: fn(&DesktopConfig) -> bool| cfg.as_ref().map(f).unwrap_or(false);
     let open = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
     let browser = MenuItem::with_id(app, "browser", "在浏览器打开", true, None::<&str>)?;
+    let lan = CheckMenuItem::with_id(
+        app, "toggle_lan", "允许局域网访问", true, flag(|c| c.lan), None::<&str>)?;
+    let https = CheckMenuItem::with_id(
+        app, "toggle_https", "启用 HTTPS", true, flag(|c| c.https), None::<&str>)?;
+    let autostart = CheckMenuItem::with_id(
+        app, "toggle_autostart", "开机自动启动", true, flag(|c| c.autostart), None::<&str>)?;
+    let sleep = CheckMenuItem::with_id(
+        app, "toggle_sleep", "阻止系统休眠", true, flag(|c| c.prevent_sleep), None::<&str>)?;
+    let sep1 = tauri::menu::PredefinedMenuItem::separator(app)?;
+    let sep2 = tauri::menu::PredefinedMenuItem::separator(app)?;
     let restart = MenuItem::with_id(app, "restart", "重启服务", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &browser, &restart, &quit])?;
+    Menu::with_items(
+        app,
+        &[&open, &browser, &sep1, &lan, &https, &autostart, &sleep, &sep2, &restart, &quit],
+    )
+}
+
+fn refresh_tray(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("main") {
+        match build_tray_menu(app) {
+            Ok(menu) => {
+                let _ = tray.set_menu(Some(menu));
+            }
+            Err(err) => eprintln!("[tray] 刷新菜单失败: {err}"),
+        }
+    }
+}
+
+fn toggle_desktop_option(app: &AppHandle, key: &str) {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut guard = state.cfg.lock().unwrap();
+        let Some(cfg) = guard.as_mut() else {
+            return;
+        };
+        match key {
+            "lan" => cfg.lan = !cfg.lan,
+            "https" => cfg.https = !cfg.https,
+            "autostart" => cfg.autostart = !cfg.autostart,
+            "prevent_sleep" => cfg.prevent_sleep = !cfg.prevent_sleep,
+            _ => return,
+        }
+        cfg.clone()
+    };
+    if let Err(err) = save_config(app, &snapshot) {
+        eprintln!("[desktop] 保存桌面选项失败: {err}");
+    }
+    *state.cfg.lock().unwrap() = Some(snapshot.clone());
+    match key {
+        "autostart" => apply_autostart(app, snapshot.autostart),
+        "prevent_sleep" => apply_prevent_sleep(snapshot.prevent_sleep),
+        // 端口绑定/协议变化必须重启后端；阅读器窗口会随之关闭。
+        "lan" | "https" => spawn_start_thread(app),
+        _ => {}
+    }
+    refresh_tray(app);
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = build_tray_menu(app)?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("MyBooks")
         .menu(&menu)
@@ -521,6 +805,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
             "browser" => open_in_browser(app),
+            "toggle_lan" => toggle_desktop_option(app, "lan"),
+            "toggle_https" => toggle_desktop_option(app, "https"),
+            "toggle_autostart" => toggle_desktop_option(app, "autostart"),
+            "toggle_sleep" => toggle_desktop_option(app, "prevent_sleep"),
             "restart" => spawn_start_thread(app),
             "quit" => quit_app(app),
             _ => {}
@@ -552,6 +840,9 @@ fn get_bootstrap(app: AppHandle) -> serde_json::Value {
         "library": cfg.as_ref().map(|c| c.library.clone()).unwrap_or_else(default_library),
         "port": cfg.as_ref().map(|c| c.port).unwrap_or_else(default_port),
         "autostart": cfg.as_ref().map(|c| c.autostart).unwrap_or(false),
+        "lan": cfg.as_ref().map(|c| c.lan).unwrap_or(false),
+        "https": cfg.as_ref().map(|c| c.https).unwrap_or(false),
+        "preventSleep": cfg.as_ref().map(|c| c.prevent_sleep).unwrap_or(false),
         "running": running,
         "webPort": port,
         "error": error,
@@ -579,6 +870,9 @@ fn save_setup(
     library: String,
     port: u16,
     autostart: bool,
+    lan: bool,
+    https: bool,
+    prevent_sleep: bool,
 ) -> Result<(), String> {
     let data_dir = data_dir.trim().to_string();
     let library = library.trim().to_string();
@@ -593,11 +887,43 @@ fn save_setup(
         library,
         port: if port == 0 { default_port() } else { port },
         autostart,
+        lan,
+        https,
+        prevent_sleep,
     };
     fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     save_config(&app, &cfg)?;
-    *app.state::<AppState>().cfg.lock().unwrap() = Some(cfg);
-    apply_autostart(&app, autostart);
+    *app.state::<AppState>().cfg.lock().unwrap() = Some(cfg.clone());
+    apply_autostart(&app, cfg.autostart);
+    apply_prevent_sleep(cfg.prevent_sleep);
+    refresh_tray(&app);
+    spawn_start_thread(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_desktop_options(
+    app: AppHandle,
+    lan: bool,
+    https: bool,
+    autostart: bool,
+    prevent_sleep: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let cfg = {
+        let mut guard = state.cfg.lock().unwrap();
+        let cfg = guard.as_mut().ok_or_else(|| "尚未完成首启设置".to_string())?;
+        cfg.lan = lan;
+        cfg.https = https;
+        cfg.autostart = autostart;
+        cfg.prevent_sleep = prevent_sleep;
+        cfg.clone()
+    };
+    save_config(&app, &cfg)?;
+    *state.cfg.lock().unwrap() = Some(cfg.clone());
+    apply_autostart(&app, cfg.autostart);
+    apply_prevent_sleep(cfg.prevent_sleep);
+    refresh_tray(&app);
     spawn_start_thread(&app);
     Ok(())
 }
@@ -613,74 +939,13 @@ fn quit_app_command(app: AppHandle) {
     quit_app(&app);
 }
 
-/// 注入到 mybooks 页面：target="_blank" 链接在 WebView 里的正确处理。
-///
-/// mybooks 前端大量 target="_blank"（管理端书籍卡片、阅读器入口、OPDS/WebDAV
-/// 说明等）。WebView2 默认拒绝新窗口 + Nuxt SPA 的动态路由（如 /book/1）直接
-/// 整页加载会 404，所以：
-/// - 同源 target=_blank → 交给 Nuxt router 做客户端跳转（动态页可用）；
-///   没有 router 时退化为整页跳转；
-/// - 外链不拦截 → WebView2 触发 new-window，由 Rust 侧用系统浏览器打开。
-const PAGE_INIT_SCRIPT: &str = r#"
-(function () {
-  if (window.__mybooksDesktopInit) return;
-  window.__mybooksDesktopInit = true;
-  function sameOrigin(u) {
-    try { return u.origin === window.location.origin; } catch (e) { return false; }
-  }
-  // 这些路径由后端直接服务（阅读器 HTML、封面/提取、API、OPDS、WebDAV、
-  // Docker 里的 MyReader 反代），不是 Nuxt 页面。交给前端 router 会被
-  // generic `/:meta/:name?` 页面接住并去请求 `/api/read/1` → 404。
-  function backendPath(path) {
-    if (!path) return false;
-    if (path === "/read" || path.indexOf("/read/") === 0) return true;
-    if (path.indexOf("/readerx/") === 0) return true;
-    if (path.indexOf("/get/") === 0) return true;
-    if (path.indexOf("/api/") === 0) return true;
-    if (path.indexOf("/static/") === 0) return true;
-    if (path.indexOf("/__mybooks_static__/") === 0) return true;
-    if (path === "/opds" || path.indexOf("/opds/") === 0) return true;
-    if (path === "/webdav" || path.indexOf("/webdav/") === 0) return true;
-    return false;
-  }
-  function go(href) {
-    var u;
-    try { u = new URL(href, window.location.href); } catch (e) { window.location.href = href; return; }
-    if (!sameOrigin(u)) { window.location.href = href; return; }
-    var target = u.pathname + u.search + u.hash;
-    var nuxt = window.$nuxt;
-    if (nuxt && nuxt.$router && !backendPath(u.pathname)) {
-      nuxt.$router.push(target).catch(function () { window.location.href = href; });
-    } else {
-      window.location.href = href;
-    }
-  }
-  document.addEventListener('click', function (e) {
-    var node = e.target;
-    while (node && node.nodeType === 1 && node.tagName !== 'A') node = node.parentNode;
-    if (!node || node.tagName !== 'A') return;
-    var href = node.getAttribute('href');
-    if (!href || href.charAt(0) === '#') return;
-    if (node.getAttribute('target') !== '_blank') return;
-    e.preventDefault();
-    e.stopPropagation();
-    go(href);
-  }, true);
-  var _open = window.open;
-  window.open = function (url) {
-    if (!url) return null;
-    var u;
-    try { u = new URL(String(url), window.location.href); } catch (e) { return _open.apply(window, arguments); }
-    if (sameOrigin(u)) { go(String(url)); return null; }
-    return _open.apply(window, arguments);
-  };
-})();
-"#;
+/// 注入到 mybooks 页面：target="_blank" 链接 + 桌面导航工具条。
+/// 脚本源文件独立放在 `desktop/src/desktop-init.js`，便于浏览器侧单测。
+const PAGE_INIT_SCRIPT: &str = include_str!("../../src/desktop-init.js");
 
 
 fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    tauri::Builder::default()        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -692,6 +957,7 @@ fn main() {
             get_bootstrap,
             get_status,
             save_setup,
+            set_desktop_options,
             restart_backend,
             quit_app_command
         ])
@@ -699,6 +965,7 @@ fn main() {
             let handle = app.handle().clone();
             eprintln!("[setup] creating main window");
             let nav_app = handle.clone();
+            let nav_app_nav = handle.clone();
             let mut builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -710,23 +977,24 @@ fn main() {
             .visible(false)
             .center()
             .resizable(true)
+            .additional_browser_args(WEBVIEW_ARGS)
             .initialization_script(PAGE_INIT_SCRIPT);
-            // WebView2 默认把用户数据放 app_local_data_dir；受限环境（如
-            // %LOCALAPPDATA% 不可写）可用该环境变量改到可写目录。
-            if let Ok(dir) = std::env::var("MYBOOKS_WEBVIEW_DATA_DIR") {
-                if !dir.trim().is_empty() {
-                    builder = builder.data_directory(PathBuf::from(dir));
-                }
+            if let Some(dir) = webview_data_dir() {
+                builder = builder.data_directory(dir);
             }
             let window = builder
                 .on_new_window(move |url, _features| {
                     // mybooks 前端大量 target="_blank"（书籍详情/阅读器/OPDS 说明等）。
                     // WebView2/Tauri 默认 Deny 新窗口 → 点击毫无反应。这里：
-                    //  - 本机后端 URL → 在同一个主窗口导航（保持单窗口模型）
-                    //  - 外链（GitHub/应用商店/微信文章等）→ 系统默认浏览器
-                    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-                    let internal = host == "127.0.0.1" || host == "localhost"
-                        || url.scheme() == "tauri";
+                    //  - 阅读器 URL → 独立阅读窗口
+                    //  - 其他本机后端 URL → 在主窗口导航
+                    //  - 外链 → 系统默认浏览器
+                    if is_reader_url(&url) {
+                        let app = nav_app.clone();
+                        std::thread::spawn(move || open_reader_window(&app, url));
+                        return tauri::webview::NewWindowResponse::Deny;
+                    }
+                    let internal = is_allowed_main_url(&nav_app, &url);
                     if internal {
                         if let Some(win) = nav_app.get_webview_window("main") {
                             let _ = win.navigate(url.clone());
@@ -738,6 +1006,26 @@ fn main() {
                     }
                     tauri::webview::NewWindowResponse::Deny
                 })
+                // 无 target=_blank 的阅读链接（例如 @click 直接 location.href）
+                // 也会在这里被拦下，改成新窗口。
+                .on_navigation(move |url| {
+                    if is_reader_url(url) {
+                        let app = nav_app_nav.clone();
+                        let target = url.clone();
+                        std::thread::spawn(move || open_reader_window(&app, target));
+                        return false;
+                    }
+                    // HTTPS 模式对整个 webview 关闭了证书校验；外部页面和
+                    // 其他 loopback 服务页面都不应在这个窗口里加载。
+                    let scheme = url.scheme();
+                    if scheme == "http" || scheme == "https" {
+                        if !is_allowed_main_url(&nav_app_nav, url) {
+                            open_external_url(url.as_str());
+                            return false;
+                        }
+                    }
+                    true
+                })
                 .build()?;
             eprintln!("[setup] loading config");
             let loaded = match load_config(&handle) {
@@ -748,6 +1036,9 @@ fn main() {
                 }
             };
             *handle.state::<AppState>().cfg.lock().unwrap() = loaded.clone();
+            if let Some(cfg) = loaded.as_ref() {
+                apply_prevent_sleep(cfg.prevent_sleep);
+            }
             // 托盘失败不应阻断应用（例如受限会话/无桌面 shell 环境）
             if let Err(err) = build_tray(&handle) {
                 eprintln!("[setup] tray unavailable: {err}");
@@ -763,6 +1054,10 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 只有主窗口收进托盘；阅读器窗口正常关闭（否则会越开越多隐藏窗口）。
+                if window.label() != "main" {
+                    return;
+                }
                 // 关闭窗口 = 收进托盘，后端继续后台运行（下载/扫描/同步不中断）
                 api.prevent_close();
                 let _ = window.hide();
@@ -771,4 +1066,29 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building mybooks desktop")
         .run(|_app, _event| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_paths_are_detected() {
+        assert!(is_reader_path("/read/1"));
+        assert!(is_reader_path("/read/1?format=epub"));
+        assert!(is_reader_path("/readerx/open"));
+        assert!(is_reader_path("/reader"));
+        assert!(!is_reader_path("/book/1"));
+        assert!(!is_reader_path("/readers"));
+    }
+
+    #[test]
+    fn only_loopback_reader_urls_open_a_window() {
+        let local = Url::parse("http://127.0.0.1:8080/read/1").unwrap();
+        assert!(is_reader_url(&local));
+        let lan = Url::parse("http://192.168.1.10:8080/read/1").unwrap();
+        assert!(!is_reader_url(&lan));
+        let external = Url::parse("https://example.com/read/1").unwrap();
+        assert!(!is_reader_url(&external));
+    }
 }

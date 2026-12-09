@@ -583,7 +583,8 @@ def spa_fallback_allowed(path: str) -> bool:
     return clean.split("/", 1)[0].lower() not in SPA_FALLBACK_EXCLUDE
 
 
-def patch_upstream_paths(layout: Layout, reader_port: int = None) -> None:
+def patch_upstream_paths(layout: Layout, reader_port: int = None,
+                         reader_server=None, tls_manager=None) -> None:
     """把上游写死在 Docker 布局（/data/...）上的模块常量改到桌面数据目录。
 
     这些常量不是 CONF 项（上游没有提供配置键），只能在 import webserver 之后、
@@ -706,6 +707,24 @@ def patch_upstream_paths(layout: Layout, reader_port: int = None) -> None:
             handler_cls._mybooks_readerx = True
     except Exception:
         logging.warning("SPA history fallback 补丁安装失败", exc_info=True)
+
+    # 有声书：frozen worker 启动方式 + 仅 TXT 的书自动转 EPUB 再朗读。
+    try:
+        from desktop_audio import install_txt_to_epub_patch, install_worker_command_patch
+
+        install_worker_command_patch()
+        install_txt_to_epub_patch(layout)
+    except Exception:
+        logging.warning("有声书桌面补丁安装失败", exc_info=True)
+
+    # SSL 设置页：桌面端没有 nginx，保存后直接热加载 TLS context。
+    if tls_manager is not None:
+        try:
+            from desktop_tls import patch_ssl_settings_handler
+
+            patch_ssl_settings_handler(tls_manager)
+        except Exception:
+            logging.warning("SSL 设置页补丁安装失败", exc_info=True)
 
     # 上游 SettingSaver.restart_async 在少数“必须重启”的设置（cookie_secret /
     # MAX_UPLOAD_SIZE / BOOK_NAMES_FORMAT 等）变更后直接 os._exit(0)，依赖

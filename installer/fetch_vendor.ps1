@@ -71,7 +71,8 @@ $ff = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -
 if (-not $ff) { throw "ffmpeg zip 里没有 ffmpeg.exe" }
 Copy-Item $ff.FullName (Join-Path $Stage "ffmpeg\ffmpeg.exe") -Force
 $fp = Get-ChildItem -Path $ffDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
-if ($fp) { Copy-Item $fp.FullName (Join-Path $Stage "ffmpeg\ffprobe.exe") -Force }
+if (-not $fp) { throw "ffmpeg zip 里没有 ffprobe.exe（有声书合并依赖）" }
+Copy-Item $fp.FullName (Join-Path $Stage "ffmpeg\ffprobe.exe") -Force
 # gyan essentials 是 GPL 构建：带 LICENSE（zip 顶层通常有 LICENSE 文本）
 $ffLicense = Get-ChildItem -Path $ffDir -Recurse -Include "LICENSE", "LICENSE.txt", "COPYING.GPLv3" |
     Select-Object -First 1

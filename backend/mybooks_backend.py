@@ -270,22 +270,83 @@ def _watch_parent(loop, parent_pid: int) -> None:
     threading.Thread(target=run, name="parent-watch", daemon=True).start()
 
 
-def _start_reader_static(layout: Layout, host: str, port: int):
+def _start_reader_static(layout: Layout, host: str, port: int,
+                         tls_context=None):
     """启动 MyReader 静态服务器；静态产物缺失/启动失败时返回 None（回退内置阅读器）。"""
     static_root = getattr(layout, "myreader_static_dir", "")
     if not reader_static_ready(static_root):
         _log("MyReader 静态产物缺失（%r），回退 epubjs/pdfjs 阅读器" % static_root)
         return None
     try:
-        server = start_reader_static(layout, host, port, log=_log)
+        server = start_reader_static(layout, host, port, log=_log,
+                                     tls_context=tls_context)
         return server
     except Exception as exc:  # noqa: BLE001 - 回退而非阻塞桌面启动
         _log("MyReader 静态服务器启动失败：%s（回退 epubjs/pdfjs）" % exc)
         return None
 
 
+def _run_epub_to_audio_worker(script: str, worker_args: list) -> int:
+    """frozen backend 的隐藏模式：以子进程方式运行 epub_to_audio/main.py。"""
+    try:
+        layout = resolve_layout()
+    except Exception as exc:  # noqa: BLE001
+        _log("有声书 worker 无法解析布局：%s" % exc)
+        return 2
+    epub_dir = os.path.abspath(
+        os.path.join(layout.runtime_root, "webserver", "epub_to_audio"))
+    main_py = os.path.abspath(script or os.path.join(epub_dir, "main.py"))
+    try:
+        if os.path.commonpath([main_py, epub_dir]) != epub_dir:
+            _log("有声书 worker 脚本越界：%s" % main_py)
+            return 2
+    except ValueError:
+        return 2
+    if not os.path.isfile(main_py):
+        _log("有声书 worker 脚本不存在：%s" % main_py)
+        return 2
+    # audiobook_generator 把日志写到相对 cwd 的 logs/；自动启动/受限快捷方式
+    # 的 cwd 可能不可写，切到数据目录保证 logs 可写（输入/输出均为绝对路径）。
+    try:
+        os.makedirs(layout.data_dir, exist_ok=True)
+        os.chdir(layout.data_dir)
+    except OSError as exc:
+        _log("有声书 worker 切换 cwd 失败：%s" % exc)
+    # audiobook_generator 以源码形式随包分发；把目录放进 sys.path 后 runpy。
+    if epub_dir not in sys.path:
+        sys.path.insert(0, epub_dir)
+    sys.argv = [main_py] + list(worker_args)
+    import runpy
+
+    try:
+        runpy.run_path(main_py, run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        try:
+            return int(exc.code or 0)
+        except (TypeError, ValueError):
+            return 0
+    except Exception:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        return 1
+
+
 def run(argv=None) -> int:
-    args = _parse_args(argv if argv is not None else sys.argv[1:])
+    # 必须先于任何 multiprocessing 使用：audiobook_generator 在 Worker 里用
+    # multiprocessing.Pool；PyInstaller 冻结后 spawn 的子进程会重新执行本 exe
+    # 并带 --multiprocessing-fork，freeze_support() 负责把它交给 PyInstaller
+    # 的 multiprocessing hook，而不是落到 argparse。
+    if getattr(sys, "frozen", False):
+        import multiprocessing
+
+        multiprocessing.freeze_support()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "--epub-to-audio-worker":
+        return _run_epub_to_audio_worker(raw[1] if len(raw) > 1 else "",
+                                         raw[2:])
+    args = _parse_args(raw)
     if args.data_dir:
         os.environ["MYBOOKS_DATA_DIR"] = args.data_dir
     if args.library:
@@ -318,8 +379,20 @@ def run(argv=None) -> int:
         # 这样 EPUB_VIEWER/PDF_READER 能按「静态层是否真的可用」决定，
         # /readerx 的 302 端口也随即可用。syncdb 子进程不需要它。
         reader_server = None
+        tls_manager = None
+        tls_context = None
         if not args.syncdb:
-            reader_server = _start_reader_static(layout, host, port)
+            from desktop_tls import TLSManager
+
+            tls_enabled = (os.environ.get("MYBOOKS_TLS") or "").strip().lower() in (
+                "1", "true", "yes", "on")
+            tls_manager = TLSManager(layout.data_dir, tls_enabled, log=_log)
+            try:
+                tls_context = tls_manager.prepare()
+            except Exception as exc:  # noqa: BLE001
+                raise BootstrapError("HTTPS 初始化失败：%s" % exc) from exc
+            reader_server = _start_reader_static(
+                layout, host, port, tls_context=tls_context)
             if reader_server is not None:
                 atexit.register(reader_server.stop)
 
@@ -355,7 +428,14 @@ def run(argv=None) -> int:
         # 必须先于 webmain.main()：Application 构造时就会启动 autoreload
         disable_tornado_autoreload()
         patch_upstream_paths(
-            layout, reader_port=reader_server.port if reader_server else None)
+            layout, reader_port=reader_server.port if reader_server else None,
+            reader_server=reader_server, tls_manager=tls_manager)
+        if tls_context is not None:
+            # 桌面端没有 nginx；替换 tornado HTTPServer，让 main() 内部创建的
+            # 监听器直接使用同一个 TLS context（证书热更新对两侧同时生效）。
+            from desktop_tls import patch_tornado_httpserver
+
+            patch_tornado_httpserver(tls_context)
 
         if args.syncdb:
             sys.argv = _build_options_argv(layout, host, port) + ["--syncdb"]
@@ -374,6 +454,8 @@ def run(argv=None) -> int:
             "pid": os.getpid(),
             "host": host,
             "port": port,
+            "scheme": "https" if tls_context is not None else "http",
+            "tls": tls_context is not None,
             "control_port": control_port,
             "control_token": token,
             "reader_port": reader_server.port if reader_server else None,
@@ -384,8 +466,8 @@ def run(argv=None) -> int:
             "installed": not install_pending,
         }
         write_json_atomic(state_path, state)
-        _log("listening on %s:%d (control %d, library %s)" % (
-            host, port, control_port, layout.library_dir))
+        _log("listening on %s://%s:%d (control %d, library %s)" % (
+            state["scheme"], host, port, control_port, layout.library_dir))
 
         def _cleanup():
             try:

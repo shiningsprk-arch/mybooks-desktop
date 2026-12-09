@@ -34,6 +34,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import posixpath
@@ -97,7 +98,13 @@ HOP_BY_HOP = frozenset({
 })
 
 REQUEST_HEADER_BLOCKLIST = HOP_BY_HOP | {
-    "host", "content-length", "accept-encoding", "origin"}
+    "host", "content-length", "accept-encoding", "origin",
+    # MyBooks is started with xheaders=True and trusts these; a LAN/same-origin
+    # client must not be able to spoof its IP/scheme/host through the proxy.
+    "x-forwarded-for", "x-forwarded-host", "x-forwarded-port",
+    "x-forwarded-proto", "x-forwarded-server", "x-real-ip", "x-scheme",
+    "forwarded", "via",
+}
 RESPONSE_HEADER_BLOCKLIST = HOP_BY_HOP | {"content-length", "connection"}
 
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -116,6 +123,16 @@ MYDICT_INSECURE_CTX = ssl.create_default_context()
 MYDICT_INSECURE_CTX.check_hostname = False
 MYDICT_INSECURE_CTX.verify_mode = ssl.CERT_NONE
 
+
+def _json_loads_strict(text: str):
+    """Reject NaN/Infinity: they are not valid JSON and serialize back as
+    non-standard tokens that other clients (and the browser's JSON.parse) reject."""
+
+    def reject(value):
+        raise ValueError("invalid JSON constant: %s" % value)
+
+    return json.loads(text, parse_constant=reject)
+
 BAIKE_USER_AGENT = (
     "Mozilla/5.0 (Linux; U; Android 16;) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/144.0.0.0 Mobile Safari/537.36"
@@ -131,7 +148,10 @@ def _is_loopback_host(host: str) -> bool:
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        addr = ipaddress.ip_address(host)
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped.is_loopback
+        return addr.is_loopback
     except ValueError:
         return False
 
@@ -212,6 +232,12 @@ def _strict_http_url(raw: str):
     parts = urllib.parse.urlsplit(raw)
     if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
         raise ValueError("only http(s) URLs are supported")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("invalid port")
     if parts.username or parts.password:
         raise ValueError("credentials are not allowed")
     if parts.fragment:
@@ -323,9 +349,12 @@ async def _open_upstream(method: str, url: str, headers: dict, body: Optional[by
     if parts.query:
         path += "?" + parts.query
     if parts.scheme == "https":
+        # Loopback upstream is the desktop's own self-signed HTTPS listener;
+        # external dictionary servers already opt into insecure_tls explicitly.
         conn = http.client.HTTPSConnection(
             host, port, timeout=timeout,
-            context=MYDICT_INSECURE_CTX if insecure_tls else None)
+            context=(MYDICT_INSECURE_CTX
+                     if (insecure_tls or _is_loopback_host(host)) else None))
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
     loop = asyncio.get_running_loop()
@@ -502,6 +531,30 @@ class _BaseHandler(tornado.web.RequestHandler):
                 return False
         return True
 
+    def _forward_headers(self) -> dict:
+        headers = {}
+        for name, value in self.request.headers.get_all():
+            if name.lower() in REQUEST_HEADER_BLOCKLIST:
+                continue
+            headers[name] = value
+        headers["Accept-Encoding"] = "identity"
+        # MyBooks runs with xheaders=True. Never trust client-supplied forwarding
+        # headers (blocked above), but a loopback peer may be a real reverse
+        # proxy, so forward its values; otherwise synthesize truthful ones.
+        trusted = self.peer_is_loopback()
+        if trusted:
+            for name in ("X-Forwarded-For", "X-Forwarded-Host",
+                         "X-Forwarded-Port", "X-Forwarded-Proto",
+                         "X-Real-IP", "X-Scheme", "Forwarded"):
+                value = self.request.headers.get(name)
+                if value:
+                    headers[name] = value
+        headers.setdefault("X-Forwarded-For", self.request.remote_ip or "")
+        proto = self.request_scheme() if trusted else (
+            "https" if self.request.protocol == "https" else "http")
+        headers.setdefault("X-Forwarded-Proto", proto)
+        return headers
+
     def resolve_mybooks_host(self, host: Optional[str]) -> Optional[str]:
         """Map a client-supplied host to the internal MyBooks origin.
 
@@ -540,6 +593,35 @@ class _BaseHandler(tornado.web.RequestHandler):
             raise ReaderStaticError("upstream response too large")
         return str(value)
 
+    def _rewrite_location(self, value: str) -> str:
+        """Never leak the internal loopback origin in an absolute redirect.
+
+        MyBooks behind this proxy may answer ``Location: http://127.0.0.1:8080/...``;
+        a LAN/HTTPS client cannot use that. Rewrite it to this request's
+        browser-visible origin (the proxy will route the path back).
+        """
+        try:
+            parts = urllib.parse.urlsplit(value)
+        except ValueError:
+            return value
+        if not parts.scheme or not parts.netloc:
+            return value
+        try:
+            origin = canonical_origin("%s://%s" % (parts.scheme, parts.netloc))
+        except ValueError:
+            return value
+        if not origins_equivalent(origin, self.config.mybooks_origin):
+            return value
+        visible = self.request_origin()
+        if not visible:
+            return value
+        rewritten = visible.rstrip("/") + (parts.path or "/")
+        if parts.query:
+            rewritten += "?" + parts.query
+        if parts.fragment:
+            rewritten += "#" + parts.fragment
+        return rewritten
+
     async def stream_upstream(self, result: UpstreamResult, include_body: bool,
                               extra_headers: Optional[dict] = None,
                               max_bytes: int = MAX_RESOURCE_BYTES) -> None:
@@ -568,6 +650,9 @@ class _BaseHandler(tornado.web.RequestHandler):
                     part for part in value.split(";")
                     if not part.strip().lower().startswith("domain="))
                 self.add_header("Set-Cookie", rewritten)
+                continue
+            if lower == "location":
+                self.add_header("Location", self._rewrite_location(value))
                 continue
             self.add_header(name, value)
         for name, value in (extra_headers or {}).items():
@@ -634,6 +719,13 @@ class _BaseHandler(tornado.web.RequestHandler):
             # We request identity; only mirror an encoding the server chose
             # explicitly, so the bytes and the header stay consistent.
             self.set_header("Content-Encoding", encoding)
+        accept_ranges = (resp.getheader("Accept-Ranges") or "").strip().lower()
+        if accept_ranges in ("bytes", "none"):
+            self.set_header("Accept-Ranges", accept_ranges)
+        if resp.status == 206:
+            content_range = resp.getheader("Content-Range")
+            if content_range:
+                self.set_header("Content-Range", content_range)
         if length is not None and (not include_body or result.method == "HEAD"):
             self.set_header("Content-Length", length)
         if not include_body or result.method == "HEAD":
@@ -695,6 +787,28 @@ class _BaseHandler(tornado.web.RequestHandler):
         # must still be allowed to read and be active. Otherwise a deactivated
         # or read-revoked account could spend the deployment-level MyDict token.
         if identity.get("canRead") is not True or identity.get("isActive") is not True:
+            return None
+        return identity
+
+    def peer_is_loopback(self) -> bool:
+        return _is_loopback_host(self.request.remote_ip or "")
+
+    async def require_reader_identity(self, allow_guest: bool = True):
+        """Valid MyBooks identity for dictionary relays.
+
+        `allow_guest=True` keeps share-link guests working for user-supplied
+        dictionaries; the deployment-level MyDict token (`server-query` /
+        `res/server`) always needs a real account.
+        """
+        identity = await self.fetch_whoami()
+        if not identity:
+            return None
+        if identity.get("canRead") is not True or identity.get("isActive") is not True:
+            return None
+        if identity.get("is_guest"):
+            return identity if allow_guest else None
+        user_id = identity.get("userId")
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
             return None
         return identity
 
@@ -994,15 +1108,6 @@ class ApiHandler(_BaseHandler):
         await self.stream_upstream(result, method != "HEAD", extra_headers=extra,
                                    max_bytes=MAX_DOWNLOAD_BYTES)
 
-    def _forward_headers(self) -> dict:
-        headers = {}
-        for name, value in self.request.headers.get_all():
-            if name.lower() in REQUEST_HEADER_BLOCKLIST:
-                continue
-            headers[name] = value
-        headers["Accept-Encoding"] = "identity"
-        return headers
-
     async def _image(self, method: str, raw_path: str, with_cookie: bool) -> None:
         if method not in ("GET", "HEAD"):
             return self.error_json(405, "Method not allowed")
@@ -1045,7 +1150,9 @@ class ApiHandler(_BaseHandler):
             result.close()
             return self.error_json(502, "Invalid avatar response")
         self.set_header("Cache-Control", "public, max-age=86400")
-        await self.stream_upstream(result, method != "HEAD")
+        await self.stream_upstream(
+            result, method != "HEAD",
+            extra_headers={"Content-Security-Policy": "sandbox; default-src 'none'"})
 
     async def _site_dict(self, method: str, raw_tail: str) -> None:
         parts = [urllib.parse.unquote(p) for p in raw_tail.split("/") if p != ""]
@@ -1164,7 +1271,7 @@ class ApiHandler(_BaseHandler):
 
     async def _json_body(self):
         try:
-            return json.loads(self.request.body.decode("utf-8"))
+            return _json_loads_strict(self.request.body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None
 
@@ -1240,6 +1347,9 @@ class ApiHandler(_BaseHandler):
             query_url = self._normalized_mydict_url(base_url, "query")
         except ValueError as exc:
             return self.error_json(400, str(exc))
+        identity = await self.require_reader_identity(allow_guest=False)
+        if not identity:
+            return self.error_json(401, "Not authenticated")
         query_url = self._merge_query(query_url, [
             ("word", word.strip()), ("full_style", "true"), ("all_langs", "true")])
         headers = {
@@ -1384,6 +1494,13 @@ class ApiHandler(_BaseHandler):
         normalized = posixpath.normpath(target_path)
         if not normalized.startswith("/dict-res/"):
             return self.error_json(400, "Only dictionary resources are relayed")
+        # All dictionary resource relays are outbound server-side requests;
+        # require a real account so a guest session (including the implicit
+        # guest identity available when a public booklist allows guest reads)
+        # cannot turn the desktop into an unauthenticated relay/SSRF.
+        identity = await self.require_reader_identity(allow_guest=False)
+        if not identity:
+            return self.error_json(401, "Not authenticated")
         netloc = _bracket_host(_canonical_host(parts_url.hostname or ""))
         if parts_url.port:
             netloc += ":%d" % parts_url.port
@@ -1395,6 +1512,9 @@ class ApiHandler(_BaseHandler):
         target = urllib.parse.urlunsplit(
             (parts_url.scheme.lower(), netloc, _quote_url_path(normalized), query, ""))
         headers = {"Accept": "*/*", "Accept-Encoding": "identity"}
+        range_header = (self.request.headers.get("Range") or "").strip()
+        if range_header and RANGE_RE.match(range_header):
+            headers["Range"] = range_header
 
         async def _relay():
             result = await _open_upstream(method, target, headers, None,
@@ -1495,6 +1615,11 @@ class ApiHandler(_BaseHandler):
                     continue
             elif key == "fontScale":
                 if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+                    continue
+                try:
+                    if not math.isfinite(float(raw)):
+                        continue
+                except (TypeError, ValueError, OverflowError):
                     continue
             elif not isinstance(raw, expected):
                 continue
@@ -1631,12 +1756,7 @@ class ProxyHandler(_BaseHandler):
         if not self.check_host_origin(allow_same_site=True):
             return self.error_json(403, "Forbidden")
         target = self.config.mybooks_origin.rstrip("/") + self.request.uri
-        headers = {}
-        for name, value in self.request.headers.get_all():
-            if name.lower() in REQUEST_HEADER_BLOCKLIST:
-                continue
-            headers[name] = value
-        headers["Accept-Encoding"] = "identity"
+        headers = self._forward_headers()
         body = self.request.body if method not in ("GET", "HEAD") else None
         try:
             result = await _open_upstream(method, target, headers, body, timeout=600)
@@ -1655,11 +1775,13 @@ class ProxyHandler(_BaseHandler):
 
 class ReaderStaticServer:
     def __init__(self, config: ReaderStaticConfig, host: str = "127.0.0.1",
-                 port: int = 9100, allow_port_fallback: bool = True):
+                 port: int = 9100, allow_port_fallback: bool = True,
+                 ssl_context: Optional[ssl.SSLContext] = None):
         self.config = config
         self.host = host
         self.preferred_port = int(port or 0)
         self.allow_port_fallback = allow_port_fallback
+        self.ssl_context = ssl_context
         self.port = 0
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[tornado.ioloop.IOLoop] = None
@@ -1692,8 +1814,13 @@ class ReaderStaticServer:
         if not self.port:
             return False
         try:
-            conn = http.client.HTTPConnection(self.probe_host(), self.port,
-                                              timeout=timeout)
+            if self.ssl_context is not None:
+                conn = http.client.HTTPSConnection(
+                    self.probe_host(), self.port, timeout=timeout,
+                    context=MYDICT_INSECURE_CTX)
+            else:
+                conn = http.client.HTTPConnection(self.probe_host(), self.port,
+                                                  timeout=timeout)
             try:
                 # Force a loopback Host so the probe exercises the HTTP stack
                 # without depending on browser-origin configuration: a LAN bind
@@ -1737,7 +1864,8 @@ class ReaderStaticServer:
                 mydict_semaphore=asyncio.Semaphore(
                     max(1, int(self.config.mydict_max_concurrency))),
                 compress_response=False)
-            server = tornado.httpserver.HTTPServer(app)
+            server = tornado.httpserver.HTTPServer(
+                app, ssl_options=self.ssl_context)
             sockets = None
             try:
                 sockets = tornado.netutil.bind_sockets(
@@ -1798,10 +1926,12 @@ def static_root_ready(path: str) -> bool:
 
 
 def start_from_layout(layout, mybooks_host: str, mybooks_port: int,
-                      log=LOG.info):
+                      log=LOG.info, tls_context=None, extra_origins=()):
     """Convenience factory used by backend/mybooks_backend.py.
 
     `layout` is a desktop_env.Layout. Returns a started server or raises.
+    `tls_context` is shared with the MyBooks listener so certificate reloads
+    apply to both; `extra_origins` carries LAN/reverse-proxy origins.
     """
     static_root = getattr(layout, "myreader_static_dir", "")
     if not static_root_ready(static_root):
@@ -1809,21 +1939,53 @@ def start_from_layout(layout, mybooks_host: str, mybooks_port: int,
     internal_host = mybooks_host
     if internal_host in ("0.0.0.0", "::", ""):
         internal_host = "127.0.0.1"
-    allowed_origins = tuple(
+    scheme = "https" if tls_context is not None else "http"
+    allowed = {
         item.strip() for item in
         os.environ.get("MYBOOKS_READER_ALLOWED_ORIGINS", "").split(",")
-        if item.strip())
+        if item.strip()
+    }
+    allowed.update(item for item in extra_origins if item)
+    if mybooks_host.strip("[]") not in ("", "127.0.0.1", "localhost", "::1"):
+        try:
+            from desktop_tls import lan_origins
+
+            allowed.update(lan_origins(mybooks_port, scheme))
+        except Exception:  # noqa: BLE001 - best effort; explicit env still wins
+            pass
     config = ReaderStaticConfig(
         static_root=os.path.abspath(static_root),
-        mybooks_origin="http://%s:%d" % (_bracket_host(internal_host), mybooks_port),
+        mybooks_origin="%s://%s:%d" % (
+            scheme, _bracket_host(internal_host), mybooks_port),
         library_root=getattr(layout, "library_dir", ""),
         data_dir=os.path.join(getattr(layout, "data_dir", ""), "reader"),
         mydict_url=os.environ.get("MYDICT_SERVER_URL", "").strip(),
         mydict_token=os.environ.get("MYDICT_SERVER_TOKEN", "").strip(),
-        allowed_origins=allowed_origins,
+        allowed_origins=tuple(sorted(allowed)),
     )
     preferred = int(os.environ.get("MYBOOKS_READER_PORT") or 9100)
-    server = ReaderStaticServer(config, host=mybooks_host, port=preferred)
+    server = ReaderStaticServer(config, host=mybooks_host, port=preferred,
+                                ssl_context=tls_context)
     port = server.start()
-    log("MyReader static: http://%s:%d (root=%s)" % (mybooks_host, port, static_root))
+    # LAN 客户端访问 reader 端口时，Host/Origin 都是 LAN IP，不是回环；
+    # origin_allowed 对非回环来源要求显式放行，所以绑定后再补上实际端口。
+    if mybooks_host.strip("[]") not in ("", "127.0.0.1", "localhost", "::1"):
+        try:
+            from desktop_tls import local_host_names, local_ip_addresses
+
+            reader_origins = set()
+            for proto in ("http", "https"):
+                for host in ("127.0.0.1", "localhost"):
+                    reader_origins.add("%s://%s:%d" % (proto, host, port))
+                for name in local_host_names():
+                    reader_origins.add("%s://%s:%d" % (proto, name, port))
+                for ip in local_ip_addresses():
+                    formatted = "[%s]" % ip if ":" in ip else ip
+                    reader_origins.add("%s://%s:%d" % (proto, formatted, port))
+            config.allowed_origins = tuple(
+                sorted(set(config.allowed_origins) | reader_origins))
+        except Exception:  # noqa: BLE001 - explicit env still covers this
+            pass
+    log("MyReader static: %s://%s:%d (root=%s)" % (
+        scheme, mybooks_host, port, static_root))
     return server

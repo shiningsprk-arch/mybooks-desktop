@@ -382,11 +382,73 @@ tools/stage_release.py   组装 Inno 输入目录
 - **重装重置数据**：卸载会保留 `{app}\data` 与 `{app}\library`，升级/重装会沿用
   旧库和 `auto.py`（包括管理员密码）；需要全新初始化时手动删除这两个目录再安装。
 - **阅读链接**：Tauri 注入脚本对 `/read/<id>` 这类后端路由不再走前端 router
-  （上游 generic `/:meta/:name?` 会接住并请求 `/api/read/1` → 404），改为整页导航。
+  （上游 generic `/:meta/:name?` 会接住并请求 `/api/read/1` → 404），改为整页导航；
+  主窗口的 `on_navigation`/`on_new_window` 会拦截它并打开**独立阅读窗口**，
+  书库/详情页留在原窗口，可同时打开多本。
+
+### Phase 5（2026-12-09）：导航、局域网/HTTPS/常驻、TTS 与有声书
+
+- **顶部导航条**：注入脚本在 Vuetify `v-app-bar` 内加「返回 / 前进 / 刷新 / 重启服务」
+  四个按钮（Alt+←/→ 快捷键；重启带确认）。Vue 重渲染删掉节点时 MutationObserver
+  自动补回；按钮只在 `http(s)` 页面出现，首启向导页不显示。
+- **阅读新窗口**：`/read/<id>`、`/readerx/*`、`/reader/*` 在主窗口被拦截，改用
+  独立 `reader-N` Tauri 窗口打开；主窗口正常接收后端重启/崩溃后的重新导航。
+- **局域网访问**：托盘勾选「允许局域网访问」后，backend 绑定 `0.0.0.0:8080`，
+  MyReader 静态层绑定 `0.0.0.0:9100`；`desktop_tls.lan_origins()` 自动把所有本机
+  网卡地址加入 reader 的 Host/Origin 白名单（不再需要手工填
+  `MYBOOKS_READER_ALLOWED_ORIGINS`）。手机/平板访问 `http://<局域网IP>:8080`。
+  Windows 首次监听会弹防火墙授权，需允许专用网络。
+- **HTTPS**：托盘勾选「启用 HTTPS」后 backend 在**同一端口**直接以 TLS 监听
+  （`tornado.httpserver.HTTPServer(ssl_options=...)`，不依赖 nginx）；MyReader
+  静态层复用同一个 `SSLContext`。证书缺失时用 `cryptography` 自动生成自签证书
+  （SAN 覆盖 localhost/127.0.0.1/本机所有网卡，10 年有效），Tauri WebView2 用
+  `--ignore-certificate-errors` 接受本机自签证书；局域网其他浏览器需手动信任。
+  设置页「更新 SSL 证书」现在**真正生效**：上游 `SSLHandlerLogic` 的
+  `nginx -t`/`service nginx reload` 被替换为 `SSLContext.load_cert_chain()` 热加载，
+  不重启服务、不断开现有连接；未启 HTTPS 时上传也会保存，供下次开启使用。
+- **常驻**：托盘新增「开机自动启动」「阻止系统休眠」（`SetThreadExecutionState`，
+  10s 续期）；关闭主窗口仍是收进托盘、后端/calibre/扫描/同步继续跑；健康检查失败
+  连续 2 次自动重启（含 MyReader 静态层）。设置写入 `desktop.json`，重启后保持。
+- **Edge TTS 朗读**：CI 从上游 `third-party/edge-tts` submodule（GPL-3.0，独立包）
+  安装并打进 backend；MyReader 的 Edge TTS 先走 wss，失败后走
+  `/api/mybooks/proxy/tts/edge` → MyBooks `/api/tts/edge`（服务端 `edge_tts`
+  代理，返回 MP3 + `X-TTS-Word-Boundaries`）。桌面端不再缺依赖，朗读/词级高亮可用
+  （需要联网）。
+- **EPUB/TXT → 有声书**：上游 `webserver/epub_to_audio` submodule（MIT）随包分发；
+  `EpubToAudioWorker` 的 `python3 main.py` 在 frozen 后端改为
+  `mybooks-backend.exe --epub-to-audio-worker` 隐藏模式（runpy 加载源码）。
+  只有 TXT 的书在管理员点「转有声书」时先由 calibre `ebook-convert` 生成临时
+  EPUB（异步线程执行，不阻塞 IOLoop；按 TXT mtime 缓存），再走原 EPUB→音频链路。
+  输出在 `<data>/audios/<book_id>`，需要联网调用 Edge TTS。
+- **P2/P3 修复**：MyDict 资源转发支持 Range/206/Content-Range；非法端口返回 400；
+  字典设置拒绝 NaN/Infinity；封面/头像响应加 `CSP: sandbox`；代理把上游
+  `Location: http://127.0.0.1:<port>/...` 改写为浏览器可见 origin；CI 下载的
+  MyReader artifact 校验全部关键文件并拒绝 stale service worker。
+- **审查后加固**：MyDict `query`/`res`/`server-query`/`server-vocab` 全部要求
+  真实 MyBooks 账号（guest 不再能借公开书单的隐式 guest 身份使用字典中继）；
+  LAN 来源同样。TXT→EPUB 改为唯一临时文件 + zip/EPUB 结构校验 + 原子
+  `os.replace` + 每本书锁，避免超时/并发留下半成品缓存。frozen worker 入口调用
+  `multiprocessing.freeze_support()`，并把 cwd 切到数据目录
+  （`audiobook_generator` 的 `logs/` 是相对 cwd 的）；`ebook-convert` 子进程
+  剥离 `_PYI_*`/`PYTHONPATH`，TEMP 不可写时回退到 `<data>/calibre-tmp`。
+  Tauri 为主窗口 remote origin 生成最小 app ACL：`default` 给本地首启页，
+  `remote` 只给 `http(s)://127.0.0.1:*`/`localhost` 的
+  `allow-restart-backend`（不含 `core:default`）；主窗口导航只允许 Tauri 页面和
+  当前 backend/reader 端口，其他 loopback 服务/外链交系统浏览器。
+  WebView2 参数保留 wry 默认项；阅读器窗口也应用 `MYBOOKS_WEBVIEW_DATA_DIR`。
+  自签证书改为 leaf（`ca=False` + KeyUsage/EKU），用
+  `data/ssl/.mybooks-self-signed` 标记区分自签/用户证书；SAN 不覆盖当前网卡/
+  主机名时自动重生成，用户上传的证书不会被覆盖。转发到 MyBooks 的
+  `X-Forwarded-*` 只信任回环反代来源，直连 LAN 请求由阅读器生成真实值。
+
 
 ### 构建与打包
 
 ```powershell
+# 上游语音/有声书子模块（HTTPS URL，CI 只拉这两个）
+git -C ..\mybooks源码\mybooks-latest submodule update --init third-party/edge-tts webserver/epub_to_audio
+python -m pip install ..\mybooks源码\mybooks-latest\third-party\edge-tts
+
 # MyReader 静态导出（首次/上游变更后；需 Node 24 + pnpm 11，产物不入库）
 python tools\build_myreader_static.py --source ..\myreader --out build\myreader-static
 
@@ -394,8 +456,12 @@ python tools\build_myreader_static.py --source ..\myreader --out build\myreader-
 ..\_spike-lib\venv-win\Scripts\python.exe tools\build_backend.py --mybooks ..\mybooks源码\mybooks-latest --myreader-static build\myreader-static
 .\dist\mybooks-backend\mybooks-backend.exe --print-layout
 
-# 壳（需要 MSVC Build Tools；本机未装时交给 CI）
+# 壳（需要 MSVC Build Tools；本机未装时交给 CI；MinGW 开发检查见下）
 cd desktop\src-tauri; cargo check; tauri build --no-bundle
+
+# 本机无 MSVC 时的 GNU 检查（需 rustup toolchain stable-x86_64-pc-windows-gnu）
+cargo +stable-x86_64-pc-windows-gnu check
+cargo +stable-x86_64-pc-windows-gnu test
 
 # 组装 + Inno（CI）
 powershell -File installer\fetch_vendor.ps1 -Stage dist\vendor
@@ -428,14 +494,16 @@ ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<abs>\dist\stage installer\mybooks-des
 
 `.github/workflows/build-windows.yml`（`workflow_dispatch` 或 `v*` tag）：
 `myreader-static` job（Node 24 + pnpm 11 + MyReader v0.10.0 + patches）先产出
-`build/myreader-static` artifact；`build` job checkout 上游 mybooks ref → Python
-3.13 + mybooks requirements + requirements-desktop → Node 18 `npm ci && npm run
-build-spa` → 下载 MyReader artifact → `tools/build_backend.py --myreader-static` →
-Rust + `tauri build --no-bundle` → `fetch_vendor.ps1` → `tools/make_test_fixture.py`
-（用解包出的 7.6 calibredb 现场建 6 本合成书 + 9 个自定义列 + 种子值）→
-**`pytest tests`**（`SHIM_CALIBRE_BIN` 指向 calibre 7.6，跑完整 shim 矩阵，含
-smoke/写 round-trip/bridge）→ `stage_release.py` → `choco install innosetup` →
-ISCC → 上传 artifact。缓存 pip/npm/pnpm/cargo，避免重复解析依赖。
+`build/myreader-static` artifact；`build` job checkout 上游 mybooks ref → 初始化
+`third-party/edge-tts` + `webserver/epub_to_audio` 两个 HTTPS submodule → Python
+3.13 + mybooks requirements + requirements-desktop + `pip install third-party/edge-tts`
+→ Node 18 `npm ci && npm run build-spa` → 下载并**逐项校验** MyReader artifact →
+`tools/build_backend.py --myreader-static` → Rust + `tauri build --no-bundle` →
+`fetch_vendor.ps1` → `tools/make_test_fixture.py`（用解包出的 7.6 calibredb 现场建
+6 本合成书 + 9 个自定义列 + 种子值）→ **`pytest tests`**（`SHIM_CALIBRE_BIN` 指向
+calibre 7.6，跑完整 shim 矩阵，含 smoke/写 round-trip/bridge/MyReader 静态层/TLS/
+有声书命令重写）→ `stage_release.py` → `choco install innosetup` → ISCC → 上传
+artifact。缓存 pip/npm/pnpm/cargo，避免重复解析依赖。
 
 **首次全绿（2026-12-05）**：[run 47497316413](https://github.com/shiningsprk-arch/mybooks-desktop/actions/runs/47497316413)
 （19 分钟，含 7.6 测试矩阵与 ISCC），产物

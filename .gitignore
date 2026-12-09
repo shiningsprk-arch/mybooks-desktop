@@ -25,3 +25,7 @@ desktop/src-tauri/.cargo/
 # 测试临时目录（本机 TEMP 指向不可写路径时的兜底）与 jieba 缓存
 tests/.tmp/
 jieba.cache
+# 本机联调产生的临时数据/日志/凭据快照（绝不能入库）
+/tmp*/
+/tmp-*/
+logs/

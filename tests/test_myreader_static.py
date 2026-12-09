@@ -189,6 +189,11 @@ class FakeMyBooks(_FakeServer):
                         self.wfile.write(b"abcd")
                         return
                     return self._text(b"x" * 100, ctype="application/octet-stream")
+                if path == "/api/some/redirect":
+                    port = self.server.server_address[1]
+                    return self._text(
+                        "go", status=302,
+                        headers={"Location": "http://127.0.0.1:%d/login" % port})
                 if path == "/api/some/toobig":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain")
@@ -305,6 +310,15 @@ class FakeMyDict(_FakeServer):
                     except OSError:
                         pass
                     return
+                if path == "/dict-res/range":
+                    if (self.headers.get("Range") or "") == "bytes=0-3":
+                        return self._send(
+                            status=206, body=b"abcd", ctype="font/woff2",
+                            headers={"Content-Range": "bytes 0-3/100",
+                                     "Accept-Ranges": "bytes"})
+                    return self._send(
+                        body=b"x" * 100, ctype="font/woff2",
+                        headers={"Accept-Ranges": "bytes"})
                 if path.startswith("/dict-res/"):
                     return self._send(
                         body=b"body{color:red}", ctype="text/css",
@@ -783,7 +797,7 @@ def test_mydict_lan_origin_requires_explicit_config(env):
 def test_mydict_resource_encoded_base_and_header_whitelist(env):
     base = encoded_base(env["mydict"].origin)
     url = "/api/mybooks/mydict/res/%s/dict-res/site/style.css" % base
-    status, headers, body = call(env["port"], "GET", url)
+    status, headers, body = call(env["port"], "GET", url, GOOD)
     assert status == 200
     assert body == b"body{color:red}"
     assert headers["content-type"].startswith("text/css")
@@ -918,7 +932,7 @@ def test_mydict_vocab_and_resource_forward_base_query(env):
     encoded = encoded_base(base)
     status, _headers, body = call(
         env["port"], "GET",
-        "/api/mybooks/mydict/res/%s/dict-res/site/style.css" % encoded)
+        "/api/mybooks/mydict/res/%s/dict-res/site/style.css" % encoded, GOOD)
     assert status == 200 and body == b"body{color:red}"
     last = [r for r in env["mydict"].requests if r[0] == "GET"][-1]
     assert last[1] == "/dict-res/site/style.css?token=abc"
@@ -995,7 +1009,7 @@ def test_slow_upstream_does_not_block_static_files(env):
     result = {}
 
     def worker():
-        result["value"] = call(env["port"], "GET", url)
+        result["value"] = call(env["port"], "GET", url, GOOD)
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
@@ -1018,7 +1032,7 @@ def test_non_2xx_upstream_close_does_not_drain_body(env):
     result = {}
 
     def worker():
-        result["value"] = call(env["port"], "GET", url)
+        result["value"] = call(env["port"], "GET", url, GOOD)
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
@@ -1055,7 +1069,7 @@ def test_stream_resource_rejects_oversized_content_length(env):
     base = encoded_base(env["mydict"].origin)
     status, headers, body = call(
         env["port"], "GET",
-        "/api/mybooks/mydict/res/%s/dict-res/toobig" % base)
+        "/api/mybooks/mydict/res/%s/dict-res/toobig" % base, GOOD)
     assert status == 502
     assert "content-encoding" not in headers
     assert "set-cookie" not in headers
@@ -1151,6 +1165,74 @@ def test_client_log_requires_json_and_sanitizes(env, caplog):
     assert "h 1 line1 line2" in text
     bad = {"Origin": request_origin(env), "Content-Type": "text/plain"}
     assert call(env["port"], "POST", url, bad, body=payload)[0] == 403
+
+
+def test_mydict_query_requires_login(env):
+    url = "/api/mybooks/mydict/query"
+    body = json.dumps({"url": env["mydict"].origin, "token": "t",
+                       "word": "hello"}).encode()
+    headers = {"Origin": request_origin(env), **JSON_HEADERS}
+    status, _headers, _payload = call(
+        env["port"], "POST", url, headers, body=body)
+    assert status == 401
+
+
+def test_mydict_server_resource_requires_login(env):
+    url = "/api/mybooks/mydict/res/server/dict-res/x.css"
+    assert call(env["port"], "GET", url)[0] == 401
+    status, _headers, body = call(env["port"], "GET", url, GOOD)
+    assert status == 200 and body == b"body{color:red}"
+
+
+def test_mydict_resource_non_loopback_requires_login(env, monkeypatch):
+    monkeypatch.setattr(mrs._BaseHandler, "peer_is_loopback", lambda self: False)
+    base = encoded_base(env["mydict"].origin)
+    url = "/api/mybooks/mydict/res/%s/dict-res/site/style.css" % base
+    assert call(env["port"], "GET", url)[0] == 401
+    status, _headers, body = call(env["port"], "GET", url, GOOD)
+    assert status == 200 and body == b"body{color:red}"
+
+
+def test_mydict_resource_range(env):
+    base = encoded_base(env["mydict"].origin)
+    url = "/api/mybooks/mydict/res/%s/dict-res/range" % base
+    status, headers, body = call(
+        env["port"], "GET", url, {**GOOD, "Range": "bytes=0-3"})
+    assert status == 206 and body == b"abcd"
+    assert headers["content-range"] == "bytes 0-3/100"
+    assert headers["accept-ranges"] == "bytes"
+
+
+def test_mydict_invalid_port_is_400(env):
+    base = encoded_base("http://127.0.0.1:bad")
+    url = "/api/mybooks/mydict/res/%s/dict-res/x.css" % base
+    assert call(env["port"], "GET", url)[0] == 400
+
+
+def test_mydict_settings_reject_nan(env):
+    url = "/api/mybooks/mydict/user-settings"
+    for bad in (b'{"settings":{"fontScale":NaN}}',
+                b'{"settings":{"fontScale":Infinity}}'):
+        status, _headers, _body = call(
+            env["port"], "PUT", url, same_origin_headers(env), body=bad)
+        assert status == 400
+
+
+def test_proxy_rewrites_internal_absolute_redirect(env):
+    host = encoded_base(env["fake"].origin)
+    status, headers, _body = call(
+        env["port"], "GET",
+        "/api/mybooks/proxy/some/redirect?host=" + host, GOOD)
+    assert status == 302
+    assert headers["location"] == request_origin(env) + "/login"
+
+
+def test_cover_response_has_sandbox_csp(env):
+    host = encoded_base(env["fake"].origin)
+    status, headers, _body = call(
+        env["port"], "GET", "/api/mybooks/cover/cover/1.jpg?host=" + host)
+    assert status == 200
+    assert headers["content-security-policy"].startswith("sandbox")
 
 
 def test_build_output_verification(tmp_path):

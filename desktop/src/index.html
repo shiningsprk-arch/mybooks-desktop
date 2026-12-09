@@ -62,6 +62,9 @@
     <div class="hint">服务端口默认 8080，被占用时会自动改用空闲端口。</div>
 
     <label class="check"><input id="autostart" type="checkbox"> 开机自动启动（最小化到托盘）</label>
+    <label class="check"><input id="lan" type="checkbox"> 允许局域网访问（手机/平板可打开）</label>
+    <label class="check"><input id="https" type="checkbox"> 启用 HTTPS（自签证书，浏览器需确认一次）</label>
+    <label class="check"><input id="prevent-sleep" type="checkbox"> 阻止系统休眠（后台常驻）</label>
 
     <button id="start-btn">开始使用</button>
   </div>
@@ -91,6 +94,9 @@
       $("data-dir-label").textContent = info.dataDir || "";
       $("library-label").textContent = info.library || "";
       $("autostart").checked = !!info.autostart;
+      $("lan").checked = !!info.lan;
+      $("https").checked = !!info.https;
+      $("prevent-sleep").checked = !!info.preventSleep;
       if (configured) {
         showProgress();
         if (info.error) showError(info.error);
@@ -132,6 +138,9 @@
     const library = (bootstrap && bootstrap.library) || "";
     const port = (bootstrap && bootstrap.port) || 8080;
     const autostart = $("autostart").checked;
+    const lan = $("lan").checked;
+    const https = $("https").checked;
+    const preventSleep = $("prevent-sleep").checked;
     if (!dataDir || !library) {
       alert("无法确定默认数据目录或书库目录，请重新启动程序。");
       return;
@@ -143,7 +152,7 @@
     $("start-btn").disabled = true;
     showProgress();
     try {
-      await invoke("save_setup", { dataDir, library, port, autostart });
+      await invoke("save_setup", { dataDir, library, port, autostart, lan, https, preventSleep });
       configured = true;
       poll();
     } catch (err) {
