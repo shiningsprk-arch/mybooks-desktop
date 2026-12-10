@@ -29,13 +29,16 @@ MyBooks Desktop — 第三方组件与许可说明
      独立 shim 包和启动引导，不改变上游业务逻辑。
 
 4. mybooks-desktop shim / Tauri 壳（本仓）
-   - 许可：AGPL-3.0（全文见 LICENSE / MYBOOKS-DESKTOP-AGPL-3.0.txt）。
+   - 许可：BSD-2-Clause（全文见根 LICENSE，副本见
+     licenses/MYBOOKS-DESKTOP-BSD-2.txt）。
    - shim/calibre 为 clean-room 重写：只调用 calibre 的公开 Python API、
      HTTP 端点与 CLI，不复制 calibre 源码。
    - 备注：书库 UTF-8 路径/文件名命名规则（截断预算、Windows 保留名等）
      的语义来自 mybooks 的 BSD-2 `utf8_construct_path_name`（该函数注释
-     自述其源自 calibre 的命名实现）。该段仅做独立实现；本仓以 AGPL-3.0
-     发布，与 GPL-3.0/BSD-2 来源链兼容。
+     自述其源自 calibre 的命名实现）。该段仅做独立实现，与 BSD-2 授权兼容。
+   - tools/myreader_static/patches/ 是从 MyReader（AGPL-3.0）源码生成的
+     构建补丁，按 AGPL-3.0 单独提供，不纳入本仓 BSD-2 授权；范围见根
+     NOTICE.md。
    - Tauri 壳：见 https://tauri.app（MIT/Apache-2.0）。
 
 5. Python 运行时与依赖（PyInstaller 收集）
@@ -51,7 +54,8 @@ MyBooks Desktop — 第三方组件与许可说明
      （HTML/JS/CSS，不含 Node 运行时），由后端内置的 Tornado 静态服务器
      在 127.0.0.1 上托管；构建时的少量静态导出补丁（构建脚本
      tools/myreader_static/patches/）不改变 Reader 功能语义。MyReader
-     与本仓同为 AGPL-3.0，源码获取地址以上述上游仓库为准。
+     为 AGPL-3.0；随附的静态导出补丁与产物同样按 AGPL-3.0 提供，源码
+     获取地址以上述上游仓库为准。
 
 7. edge-tts（PoxenStudio/edge-tts，Edge 在线朗读）
    - 主页：https://github.com/PoxenStudio/edge-tts

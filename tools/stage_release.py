@@ -97,11 +97,11 @@ def main(argv=None) -> int:
 
     licenses_dst = os.path.join(stage, "licenses")
     os.makedirs(licenses_dst, exist_ok=True)
-    # 本仓 AGPL-3.0 全文也随安装包分发
+    # 本仓 BSD-2 全文也随安装包分发
     root_license = os.path.join(REPO, "LICENSE")
     if os.path.isfile(root_license):
         shutil.copy2(root_license,
-                     os.path.join(licenses_dst, "MYBOOKS-DESKTOP-AGPL-3.0.txt"))
+                     os.path.join(licenses_dst, "MYBOOKS-DESKTOP-BSD-2.txt"))
     if os.path.isdir(args.licenses):
         for name in os.listdir(args.licenses):
             src = os.path.join(args.licenses, name)

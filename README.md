@@ -153,6 +153,6 @@ Edge TTS 需要联网访问微软在线语音服务。检查网络、代理或�
 
 ## 许可证
 
-本仓库以 **AGPL-3.0** 发布，全文见 [LICENSE](LICENSE)。
+本仓库原创代码以 **BSD-2-Clause** 发布，全文见 [LICENSE](LICENSE)；MyReader 静态导出补丁等 AGPL-3.0 衍生内容的范围见 [NOTICE.md](NOTICE.md)。
 
 安装包分发的第三方组件保持各自许可，包括 calibre（GPL-3.0）、FFmpeg（GPL-3.0-or-later）、MyReader（AGPL-3.0）、edge-tts（GPL-3.0）等。来源与合规说明见 [`installer/licenses/NOTICE.txt`](installer/licenses/NOTICE.txt)。
