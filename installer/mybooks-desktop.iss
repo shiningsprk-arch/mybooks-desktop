@@ -1,4 +1,4 @@
-; mybooks-desktop Inno Setup 安装器。
+﻿; mybooks-desktop Inno Setup 安装器。
 ;
 ; 输入 = tools/stage_release.py 组装好的单一目录（默认 dist\stage）：
 ;   MyBooks.exe                  Tauri 壳
@@ -68,6 +68,9 @@ Source: "{#SourceDir}\backend\*"; DestDir: "{app}\backend"; Flags: ignoreversion
 Source: "{#SourceDir}\calibre\*"; DestDir: "{app}\calibre"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs
+; dontcopy：不会自动复制；[Code] 里用 ExtractTemporaryFile 解压到 {tmp}，
+; 由 PrepareToInstall 在缺 WebView2 时静默安装
+Source: "{#SourceDir}\webview2\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Icons]
 Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 MyBooks"
@@ -75,7 +78,7 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启�
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent; Check: WebView2Installed
 
 [UninstallRun]
 ; 先结束托盘/后端/calibre-server，避免文件占用导致卸载残留
@@ -88,7 +91,99 @@ Type: filesandordirs; Name: "{app}\backend"
 Type: filesandordirs; Name: "{app}\calibre"
 Type: filesandordirs; Name: "{app}\ffmpeg"
 
+[CustomMessages]
+chinesesimplified.WebView2InstallFailed=WebView2 Runtime 自动安装失败（可能没有网络或被代理拦截）。继续安装后需要手动安装 WebView2 才能启动，是否继续？
+chinesesimplified.WebView2InstallFailedSilent=WebView2 Runtime 自动安装失败，请手动安装后重试。
+chinesesimplified.WebView2InstallAborted=安装已取消：缺少 WebView2 Runtime。
+chinesesimplified.WebView2ExecFailed=无法启动 WebView2 安装程序。
+chinesesimplified.WebView2ManualHint=请从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载并安装 WebView2 Runtime。
+english.WebView2InstallFailed=Failed to install the WebView2 Runtime automatically (no network or blocked by a proxy). Continue installing MyBooks? The app will not start until WebView2 is installed.
+english.WebView2InstallFailedSilent=Failed to install the WebView2 Runtime automatically. Install it manually and try again.
+english.WebView2InstallAborted=Installation cancelled: the WebView2 Runtime is missing.
+english.WebView2ExecFailed=Could not start the WebView2 installer.
+english.WebView2ManualHint=Download and install the WebView2 Runtime from https://developer.microsoft.com/microsoft-edge/webview2/
+
 [Code]
+// WebView2 Runtime 检测：微软官方的 EdgeUpdate Clients 注册表项。
+function ReadWebView2Version(RootKey: Integer; const SubKey: String): String;
+var
+  Version: String;
+begin
+  Result := '';
+  if RegQueryStringValue(RootKey, SubKey, 'pv', Version) then
+    Result := Version;
+end;
+
+function IsWebView2Version(const Version: String): Boolean;
+begin
+  Result := (Version <> '') and (Version <> '0.0.0.0');
+end;
+
+function WebView2Installed(): Boolean;
+var
+  V64, V64x86, V32, VUser: String;
+begin
+  V64 := ReadWebView2Version(HKLM64,
+    'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
+  V64x86 := ReadWebView2Version(HKLM64,
+    'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
+  V32 := ReadWebView2Version(HKLM32,
+    'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
+  VUser := ReadWebView2Version(HKCU,
+    'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
+  Result := IsWebView2Version(V64);
+  if not Result then Result := IsWebView2Version(V64x86);
+  if not Result then Result := IsWebView2Version(V32);
+  if not Result then Result := IsWebView2Version(VUser);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Installer: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  if WebView2Installed() then
+    exit;
+
+  // [Files] 的 dontcopy 文件不会自动解压，必须在这里显式解到 {tmp}。
+  try
+    ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
+  except
+    Result := ExpandConstant('{cm:WebView2InstallAborted}') + #13#10 + ExpandConstant('{cm:WebView2ManualHint}');
+    exit;
+  end;
+
+  Installer := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
+  if not FileExists(Installer) then
+  begin
+    Result := ExpandConstant('{cm:WebView2InstallAborted}') + #13#10 + ExpandConstant('{cm:WebView2ManualHint}');
+    exit;
+  end;
+  if not Exec(Installer, '/silent /install', '', SW_SHOW,
+      ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result := ExpandConstant('{cm:WebView2ExecFailed}') + #13#10 + ExpandConstant('{cm:WebView2ManualHint}');
+    exit;
+  end;
+
+  // 3010 = 安装成功但需要重启；注册表可能尚未刷新，按成功处理。
+  if WebView2Installed() then
+    exit;
+  if (ResultCode = 0) or (ResultCode = 3010) then
+  begin
+    if ResultCode = 3010 then
+      NeedsRestart := True;
+    exit;
+  end;
+
+  if WizardSilent then
+    Result := ExpandConstant('{cm:WebView2InstallFailedSilent}')
+  else if MsgBox(ExpandConstant('{cm:WebView2InstallFailed}'),
+      mbError, MB_YESNO) = IDNO then
+    Result := ExpandConstant('{cm:WebView2InstallAborted}') + #13#10 + ExpandConstant('{cm:WebView2ManualHint}');
+end;
+
 // calibre 7.6 的 portable 目录/资源文件很多，安装进度显示更友好一些
 procedure CurStepChanged(CurStep: TSetupStep);
 begin

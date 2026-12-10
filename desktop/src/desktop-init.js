@@ -129,44 +129,85 @@
     return button;
   }
 
+  function desktopConfirm(title, message) {
+    // 主窗口的 default layout 会监听这个事件并用真正的 AppDialog 渲染；
+    // 布局还没挂载（如 starting/异常页）时退回原生 confirm。
+    if (window.__mybooksDesktopDialogHost) {
+      return new Promise(function (resolve) {
+        var settled = false;
+        var finish = function (value) {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        var detail = {
+          title: title,
+          message: message,
+          resolve: finish,
+          handled: false,
+        };
+        try {
+          window.dispatchEvent(
+            new CustomEvent("mybooks:desktop-confirm", { detail: detail }),
+          );
+        } catch (err) {
+          finish(window.confirm(title + "\n\n" + message));
+          return;
+        }
+        // 监听器同步执行；没有 host 消费则回退原生 confirm，避免 Promise 永久挂起。
+        if (!detail.handled) {
+          finish(window.confirm(title + "\n\n" + message));
+        }
+      });
+    }
+    return Promise.resolve(window.confirm(title + "\n\n" + message));
+  }
+
   function restartBackend() {
     if (!isTauri) return;
-    if (
-      !window.confirm(
-        "重启 MyBooks 服务？阅读窗口会关闭，后台任务会短暂中断。",
-      )
-    ) {
-      return;
-    }
-    try {
-      var api = window.__TAURI__ && window.__TAURI__.core;
-      var invoke = api && api.invoke;
-      if (!invoke) {
-        var internals = window.__TAURI_INTERNALS__;
-        invoke = internals && internals.invoke;
+    desktopConfirm(
+      "重启 MyBooks 服务？",
+      "阅读窗口会关闭，后台任务会短暂中断。",
+    ).then(function (ok) {
+      if (!ok) return;
+      try {
+        var api = window.__TAURI__ && window.__TAURI__.core;
+        var invoke = api && api.invoke;
+        if (!invoke) {
+          var internals = window.__TAURI_INTERNALS__;
+          invoke = internals && internals.invoke;
+        }
+        if (!invoke) return;
+        var result = invoke("restart_backend");
+        if (result && result.catch) {
+          result.catch(function (err) {
+            console.error("[MyBooks] restart failed", err);
+          });
+        }
+      } catch (err) {
+        console.error("[MyBooks] restart failed", err);
       }
-      if (!invoke) return;
-      var result = invoke("restart_backend");
-      if (result && result.catch) {
-        result.catch(function (err) {
-          console.error("[MyBooks] restart failed", err);
-        });
-      }
-    } catch (err) {
-      console.error("[MyBooks] restart failed", err);
-    }
+    });
   }
 
   function installNav() {
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
-    if (document.getElementById(NAV_ID)) return;
     var host = document.querySelector(".v-app-bar .v-toolbar__content");
     if (!host) return;
+    // Vue 会在挂载后异步补上登录态控件，可能追加到我们后面；位置不对就重挂。
+    // 已经是最后一个子节点时不再 append，避免 MutationObserver 自激循环。
+    var existing = document.getElementById(NAV_ID);
+    if (existing) {
+      if (existing.parentNode !== host || host.lastElementChild !== existing) {
+        host.appendChild(existing);
+      }
+      return;
+    }
 
     var box = document.createElement("div");
     box.id = NAV_ID;
     box.style.cssText =
-      "display:flex;align-items:center;gap:2px;margin-right:6px;flex:0 0 auto;";
+      "display:flex;align-items:center;gap:2px;margin-left:6px;flex:0 0 auto;";
 
     var style = document.createElement("style");
     style.textContent =
@@ -191,7 +232,7 @@
     box.appendChild(navButton("刷新 (F5)", ICONS.refresh, function () { location.reload(); }));
     box.appendChild(navButton("重启服务", ICONS.restart, restartBackend));
 
-    host.insertBefore(box, host.firstChild);
+    host.appendChild(box);
   }
 
   if (document.readyState === "loading") {

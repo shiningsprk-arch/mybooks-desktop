@@ -542,6 +542,15 @@ fn start_backend_blocking(app: &AppHandle) -> Result<u16, String> {
         }
         let backend = spawn_backend(&cfg)?;
         let port = backend.port;
+        // backend.json 在启动状态服务器 bind 之前写入；等端口真正能应答再
+        // 导航，避免 WebView2 落到“连接被拒绝”错误页且没有工具条可刷新。
+        let wait_until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < wait_until {
+            if http_ok(port, cfg.https) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         *state.backend.lock().unwrap() = Some(backend);
         navigate_to_backend(app, port);
         Ok(port)

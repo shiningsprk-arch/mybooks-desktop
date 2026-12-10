@@ -23,6 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))  # mybooks-deskto
 CLONE = os.environ.get("MYBOOKS_CLONE") or os.path.join(
     os.path.dirname(ROOT), "mybooks源码", "mybooks-latest")
 SHIM = os.path.join(ROOT, "shim")
+FONT_DIR = os.path.join(ROOT, "backend", "fonts")
 APP_DIST = os.environ.get("MYBOOKS_APP_DIST", "")
 SYSTEM_PLUGINS = os.environ.get("MYBOOKS_SYSTEM_PLUGINS", "")
 MYREADER_STATIC = os.environ.get("MYBOOKS_MYREADER_STATIC", "")
@@ -57,6 +58,9 @@ def module_available(name):
 
 datas = []
 add_tree(datas, SHIM, "shim")
+# Lato：上游 AZW3 转换固定 --embed-font-family Lato；后端启动时复制到
+# <data>/calibre-config/fonts（calibre 字体扫描器会读该目录）。
+add_tree(datas, FONT_DIR, "fonts")
 add_tree(datas, APP_DIST, "app/dist")
 add_tree(datas, SYSTEM_PLUGINS, "system-plugins")
 # MyReader 静态导出（readerx/open.html + _next/static）；缺省不打包，
@@ -95,12 +99,24 @@ for pkg in ("sentencex", "ebooklib", "mutagen"):
     if module_available(pkg):
         datas += collect_data_files(pkg)
 
+# 外置工具箱 epub_translator 运行时才 import；包内 Jinja 模板也要随包。
+for pkg in ("epub_translator", "mathml2latex", "resource_segmentation"):
+    if module_available(pkg):
+        datas += collect_data_files(pkg)
+
 hiddenimports = [
     name for name in collect_submodules("webserver")
     if not name.startswith("webserver.test")
 ]
 hiddenimports += collect_submodules("social_core.backends")
 hiddenimports += collect_submodules("edge_tts")
+# 外置工具箱 md_to_epub 会在运行时 import；webserver 自身不 import，
+# PyInstaller 静态分析收不到（frozen 后报 deps.missing: mdit-py-plugins）。
+hiddenimports += collect_submodules("mdit_py_plugins")
+# 外置工具箱 epub_translator（EPUB 翻译）的运行时依赖，webserver 不 import。
+for pkg in ("epub_translator", "mathml2latex", "resource_segmentation"):
+    if module_available(pkg):
+        hiddenimports += collect_submodules(pkg)
 hiddenimports += [
     "social_tornado",
     "sqlalchemy.dialects.sqlite",

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import logging
 import os
 import secrets
 import signal
@@ -36,6 +37,7 @@ from desktop_env import (  # noqa: E402
     detect_installed,
     disable_tornado_autoreload,
     ensure_library,
+    install_calibre_fonts,
     pick_port,
     preload_settings_modules,
     patch_upstream_paths,
@@ -365,10 +367,13 @@ def run(argv=None) -> int:
             for name in ("app_dir", "data_dir", "runtime_root", "shim_dir",
                          "calibre_dir", "ffmpeg_dir", "html_dir", "library_dir",
                          "settings_dir", "system_plugins_dir",
-                         "myreader_static_dir", "log_dir"):
+                         "myreader_static_dir", "fonts_dir", "log_dir"):
                 print("%-20s %s" % (name, getattr(layout, name)))
             return 0
         layout.ensure_dirs()
+        # 上游 AZW3 转换固定嵌入 Lato；calibre 只扫描配置目录下的 fonts/。
+        # 必须在 calibre-server / ebook-convert 启动前就位。
+        install_calibre_fonts(layout, log=logging.getLogger("desktop"))
 
         # 端口：显式 --port / MYBOOKS_PORT 优先，占用则自动换空闲端口
         host = args.host or "127.0.0.1"

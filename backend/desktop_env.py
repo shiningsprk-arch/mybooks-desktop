@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -112,6 +113,7 @@ class Layout:
     settings_dir: str
     log_dir: str
     myreader_static_dir: str = ""  # MyReader 静态导出产物（readerx/open.html 所在）
+    fonts_dir: str = ""           # 随包字体（Lato；AZW3 转换用）
 
     @property
     def db_path(self) -> str:
@@ -331,6 +333,12 @@ def resolve_layout(environ=None, frozen=None, executable=None,
     if not html_dir:
         raise BootstrapError("找不到前端目录（app/dist 或 webserver/resources）：%r" % (html_candidates,))
 
+    # 随包字体：frozen 在 _internal/fonts，开发在 backend/fonts。
+    font_candidates = [os.path.join(meipass, "fonts")] if frozen else [
+        os.path.join(repo_dir, "backend", "fonts"),
+    ]
+    fonts_dir = _first_existing_dir(font_candidates)
+
     system_plugins = _env(environ, "MYBOOKS_SYSTEM_PLUGINS")
     if not system_plugins:
         cands = [os.path.join(meipass, "system-plugins")] if frozen else [
@@ -371,6 +379,7 @@ def resolve_layout(environ=None, frozen=None, executable=None,
         i18n_dir=i18n_dir,
         system_plugins_dir=system_plugins,
         myreader_static_dir=myreader_static_dir,
+        fonts_dir=fonts_dir,
         library_dir=library_dir,
         settings_dir=settings_dir,
         log_dir=log_dir,
@@ -527,6 +536,57 @@ def calibre_tool(layout: Layout, name: str) -> str:
     return os.path.join(layout.calibre_dir, exe)
 
 
+def install_calibre_fonts(layout: Layout, log=logging) -> int:
+    """把随包字体复制到 calibre 配置目录的 fonts/。
+
+    上游 AZW3 转换固定 ``--embed-font-family Lato``；calibre 的
+    ``font_scanner`` 会扫描 ``<CALIBRE_CONFIG_DIRECTORY>/fonts``
+    （calibre 7.6 scanner.py:204），因此桌面端不需要改系统字体目录。
+    文件大小相同视为已安装，失败只告警，不阻断后端启动。
+    """
+    source = layout.fonts_dir
+    if not source or not os.path.isdir(source):
+        return 0
+    target = os.path.join(layout.data_dir, "calibre-config", "fonts")
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as exc:
+        log.warning("创建字体目录失败 %s: %s", target, exc)
+        return 0
+    try:
+        names = sorted(os.listdir(source))
+    except OSError as exc:
+        log.warning("读取随包字体目录失败 %s: %s", source, exc)
+        return 0
+    copied = 0
+    for name in names:
+        lower = name.lower()
+        if not (lower.endswith(".ttf") or lower.endswith(".otf")
+                or lower == "ofl.txt"):
+            continue
+        src = os.path.join(source, name)
+        dst = os.path.join(target, name)
+        if not os.path.isfile(src):
+            continue
+        try:
+            if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src):
+                continue
+            fd, tmp = tempfile.mkstemp(prefix=".font-", suffix=".tmp", dir=target)
+            os.close(fd)
+            try:
+                shutil.copy2(src, tmp)
+                os.replace(tmp, dst)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            copied += 1
+        except OSError as exc:
+            log.warning("安装字体失败 %s -> %s: %s", src, dst, exc)
+    if copied:
+        log.info("已安装 %d 个随包字体到 %s", copied, target)
+    return copied
+
+
 def disable_tornado_autoreload() -> None:
     """关闭 Tornado 的 autoreload（桌面端必须）。
 
@@ -556,10 +616,18 @@ def disable_tornado_autoreload() -> None:
 # 未命中路径回退成 index.html；同理 Tauri 壳也不能用前端 router 处理。
 SPA_FALLBACK_EXCLUDE = (
     "api", "get", "read", "reader", "readerx", "opds", "webdav",
+    "podcast", "auth",
     # 静态资源前缀：缺失时应该 404，不能回退成 SPA HTML
     "static", "avatar", "logo", "_nuxt", "fonts", "assets", "images",
     "locales", "vendor",
 )
+
+# 启动期这些路径应继续返回 503（OPDS/WebDAV 客户端会按 Retry-After 重试），
+# 不能像静态资源缺失一样返回 404。
+SPA_BACKEND_PREFIXES = frozenset({
+    "api", "get", "read", "reader", "readerx", "opds", "webdav",
+    "podcast", "auth",
+})
 
 
 # 静态文件后缀白名单：只拒绝这些，不能按“带点”一律拒绝——分类页
@@ -581,6 +649,96 @@ def spa_fallback_allowed(path: str) -> bool:
     if os.path.splitext(last)[1].lower() in SPA_STATIC_SUFFIXES:
         return False
     return clean.split("/", 1)[0].lower() not in SPA_FALLBACK_EXCLUDE
+
+
+def install_startup_spa(layout: Layout) -> bool:
+    """让启动状态服务器直接提供 Nuxt SPA，复用上游真正的 starting.vue。
+
+    上游启动期只返回一段 503 文本页；把状态服务器的 catch-all 改成
+    ``app/dist`` 静态服务后，浏览器在未就绪时就能加载 SPA。``/api/*`` 仍由
+    状态服务器返回 ``server_starting``，前端 ``mybooks.js`` 会把页面带到
+    ``/starting``；``starting.vue`` 轮询 ``/api/startup/status``，就绪后跳回。
+    没有构建产物（如开发时只有 webserver/resources）则保持原 503 页。
+    """
+    spa_dir = layout.html_dir
+    if (not spa_dir
+            or not os.path.isdir(os.path.join(spa_dir, "_nuxt"))
+            or not os.path.isfile(os.path.join(spa_dir, "index.html"))):
+        return False
+    try:
+        from webserver import startup_status
+    except Exception:
+        return False
+    startup_status._mybooks_spa_dir = spa_dir
+    handler_cls = startup_status._StartingPageHandler
+    if getattr(handler_cls, "_mybooks_spa", False):
+        return True
+
+    import mimetypes
+    import urllib.parse
+
+    # 不用裸 mimetypes：Windows 注册表可能把 .js/.mjs 映射成 text/plain。
+    try:
+        from myreader_static_server import STATIC_MIME_OVERRIDES
+    except Exception:
+        STATIC_MIME_OVERRIDES = {}
+
+    fallback = handler_cls._reply
+
+    def _get(self, *args, **kwargs):
+        root_dir = getattr(startup_status, "_mybooks_spa_dir", "") or spa_dir
+        index = os.path.join(root_dir, "index.html")
+        rel = urllib.parse.unquote(self.request.path or "/").lstrip("/")
+        # 根路径直接进 starting，避免先渲染首页再被前端插件重定向。
+        if rel == "":
+            if os.path.isfile(index):
+                self.redirect("/starting?next=%2F", permanent=False)
+            else:
+                fallback(self)
+            return
+        root = os.path.realpath(root_dir)
+        target = os.path.realpath(os.path.join(root, rel.replace("/", os.sep)))
+        try:
+            inside = os.path.normcase(os.path.commonpath([root, target])) == \
+                os.path.normcase(root)
+        except ValueError:
+            inside = False
+        if not inside:
+            self.set_status(404)
+            self.write(b"Not Found")
+            return
+        normalized_rel = os.path.relpath(target, root).replace(os.sep, "/")
+        if os.path.isfile(target):
+            ext = os.path.splitext(target)[1].lower()
+            ctype = (STATIC_MIME_OVERRIDES.get(ext)
+                     or mimetypes.guess_type(target)[0]
+                     or "application/octet-stream")
+            self.set_status(200)
+            self.set_header("Content-Type", ctype)
+            self.set_header("Content-Length", str(os.path.getsize(target)))
+            if normalized_rel.startswith("_nuxt/"):
+                self.set_header("Cache-Control", "public, max-age=31536000, immutable")
+            else:
+                self.set_header("Cache-Control", "no-cache")
+            with open(target, "rb") as fh:
+                self.write(fh.read())
+            return
+        if normalized_rel.split("/", 1)[0].lower() in SPA_BACKEND_PREFIXES:
+            fallback(self)
+            return
+        if not spa_fallback_allowed(normalized_rel) or not os.path.isfile(index):
+            self.set_status(404)
+            self.write(b"Not Found")
+            return
+        self.set_status(200)
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.set_header("Cache-Control", "no-cache")
+        with open(index, "rb") as fh:
+            self.write(fh.read())
+
+    handler_cls.get = _get
+    handler_cls._mybooks_spa = True
+    return True
 
 
 def patch_cover_font(image_generator, font_path: str) -> bool:
@@ -731,6 +889,12 @@ def patch_upstream_paths(layout: Layout, reader_port: int = None,
             handler_cls._mybooks_readerx = True
     except Exception:
         logging.warning("SPA history fallback 补丁安装失败", exc_info=True)
+
+    # 启动期状态服务直接提供 app/dist，复用真正的 starting.vue（见函数注释）。
+    try:
+        install_startup_spa(layout)
+    except Exception:
+        logging.warning("启动页 SPA 补丁安装失败", exc_info=True)
 
     # 有声书：frozen worker 启动方式 + 仅 TXT 的书自动转 EPUB 再朗读。
     try:

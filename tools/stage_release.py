@@ -77,6 +77,10 @@ def main(argv=None) -> int:
     _require(os.path.join(vendor, "ffmpeg", "ffmpeg.exe"), "ffmpeg")
     _require(os.path.join(vendor, "ffmpeg", "ffprobe.exe"),
              "ffprobe（有声书合并）")
+    webview2 = os.path.join(vendor, "webview2", "MicrosoftEdgeWebview2Setup.exe")
+    if not os.path.isfile(webview2):
+        raise SystemExit(
+            "缺少 WebView2 bootstrapper：%s\n先运行 installer/fetch_vendor.ps1" % webview2)
 
     if os.path.isdir(stage):
         shutil.rmtree(stage)
@@ -89,6 +93,7 @@ def main(argv=None) -> int:
     _copytree(backend, os.path.join(stage, "backend"))
     _copytree(os.path.join(vendor, "calibre"), os.path.join(stage, "calibre"))
     _copytree(os.path.join(vendor, "ffmpeg"), os.path.join(stage, "ffmpeg"))
+    _copytree(os.path.join(vendor, "webview2"), os.path.join(stage, "webview2"))
 
     licenses_dst = os.path.join(stage, "licenses")
     os.makedirs(licenses_dst, exist_ok=True)

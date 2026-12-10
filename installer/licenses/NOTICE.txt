@@ -1,7 +1,8 @@
 MyBooks Desktop — 第三方组件与许可说明
 ========================================
 
-本安装包捆绑/分发以下第三方组件，均为**未修改的独立程序**：
+本安装包捆绑/分发以下第三方组件；独立程序保持未修改，内置代码的
+桌面补丁见第 3 条。
 
 1. calibre 7.6（portable 版）
    - 主页：https://calibre-ebook.com
@@ -19,10 +20,13 @@ MyBooks Desktop — 第三方组件与许可说明
      THIRD-PARTY-SOURCES.txt。
 
 3. MyBooks（PoxenStudio/mybooks）
-   - 许可：BSD-2-Clause
-   - 说明：本安装包内嵌的是上游代码的未修改副本；桌面适配通过
-     `--path-calibre` 挂载点（上游本就提供的扩展位）加载独立 shim 包，
-     不修改上游源码。
+   - 许可：BSD-2-Clause（全文见 licenses/MYBOOKS-BSD-2.txt）
+   - 说明：安装包内嵌上游代码，并通过 installer/patches/ 应用两个小补丁：
+     转换错误处理（检查 ebook-convert 退出码、把 stderr 尾部写入任务错误、
+     失败任务不再标记为完成）和 AppDialog 宿主（桌面壳重启确认框）；
+     其余代码保持上游原样。
+   - 桌面适配通过 `--path-calibre` 挂载点（上游本就提供的扩展位）加载
+     独立 shim 包和启动引导，不改变上游业务逻辑。
 
 4. mybooks-desktop shim / Tauri 壳（本仓）
    - 许可：AGPL-3.0（全文见 LICENSE / MYBOOKS-DESKTOP-AGPL-3.0.txt）。
@@ -72,3 +76,19 @@ MyBooks Desktop — 第三方组件与许可说明
    - 许可：Apache-2.0 OR BSD-3-Clause
    - 说明：仅在启用 HTTPS 且证书缺失时生成自签证书；用户上传正式证书后
      不再需要生成。
+
+10. Lato 字体（AZW3 转换）
+   - 主页：https://github.com/google/fonts/tree/main/ofl/lato
+   - 许可：SIL Open Font License 1.1（全文见 licenses/LATO-OFL-1.1.txt）
+   - 说明：上游 AZW3 转换固定 `--embed-font-family Lato`；安装包随
+     backend/fonts 分发 Lato Regular/Bold/Italic/BoldItalic，后端启动时
+     复制到 `<data>/calibre-config/fonts`，供 calibre 字体扫描器读取。
+     字体未做修改，来源与 SHA-256 见 backend/fonts/SOURCE.txt。
+
+11. Microsoft Edge WebView2 Evergreen Bootstrapper
+   - 主页：https://developer.microsoft.com/microsoft-edge/webview2/
+   - 下载：https://go.microsoft.com/fwlink/p/?LinkId=2124703
+   - 许可：Microsoft Software License Terms for Microsoft Edge WebView2 Runtime
+   - 说明：安装包内嵌未修改的 bootstrapper；仅当系统缺少 WebView2 Runtime
+     时由 Inno 安装器静默运行 `/silent /install`，安装过程需要联网。
+     版本、SHA-256 与签名者见 licenses/THIRD-PARTY-SOURCES.txt。

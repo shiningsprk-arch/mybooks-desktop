@@ -16,11 +16,6 @@
   "bundle": {
     "active": false,
     "targets": "all",
-    "icon": ["icons/icon.ico"],
-    "windows": {
-      "webviewInstallMode": {
-        "type": "embedBootstrapper"
-      }
-    }
+    "icon": ["icons/icon.ico"]
   }
 }

@@ -10,7 +10,7 @@ on:
       mybooks_ref:
         description: "PoxenStudio/mybooks 的 tag/分支/commit"
         required: true
-        default: "v4.8.1"
+        default: "b73528d16aa2739cb5271bf4604d3276db711297"
       version:
         description: "安装包版本号（默认 0.1.0-dev.<run>）"
         required: false
@@ -88,7 +88,7 @@ jobs:
     timeout-minutes: 90
     needs: myreader-static
     env:
-      MYBOOKS_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.mybooks_ref || 'v4.8.1' }}
+      MYBOOKS_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.mybooks_ref || 'b73528d16aa2739cb5271bf4604d3276db711297' }}
       PYTHONUTF8: "1"
     steps:
       - name: Checkout mybooks-desktop
@@ -140,6 +140,9 @@ jobs:
           python -m pip install .upstream/mybooks/third-party/edge-tts
           python -m pip install "pyinstaller>=6.10"
           python -c "import edge_tts, pydub, ebooklib, sentencex; print('audio deps ok')"
+
+      - name: Apply desktop patches to upstream
+        run: python tools/apply_upstream_patches.py --mybooks .upstream/mybooks
 
       - name: Build frontend (Nuxt 2 SPA)
         working-directory: .upstream/mybooks/app
@@ -209,7 +212,7 @@ jobs:
         working-directory: desktop/src-tauri
         run: tauri build --no-bundle
 
-      - name: Fetch vendor (calibre 7.6 + ffmpeg + licenses)
+      - name: Fetch vendor (calibre 7.6 + ffmpeg + webview2 + licenses)
         shell: pwsh
         run: ./installer/fetch_vendor.ps1 -Stage dist/vendor
 

@@ -23,6 +23,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 WORKSPACE = os.path.dirname(REPO)
 
+try:
+    from apply_upstream_patches import apply_patches, revert_patches
+except ImportError:  # 作为包导入时（测试）
+    from tools.apply_upstream_patches import apply_patches, revert_patches
+
 
 def _default_clone() -> str:
     return os.path.join(WORKSPACE, "mybooks源码", "mybooks-latest")
@@ -56,6 +61,10 @@ def verify(dist_root: str, require_myreader: bool = True) -> None:
         os.path.join(internal, "shim", "calibre", "__init__.py"): "shim calibre",
         os.path.join(internal, "shim", "inotify_simple.py"): "shim inotify_simple",
         os.path.join(internal, "shim", "pwd.py"): "shim pwd",
+        os.path.join(internal, "fonts", "Lato-Regular.ttf"): "Lato Regular",
+        os.path.join(internal, "fonts", "Lato-Bold.ttf"): "Lato Bold",
+        os.path.join(internal, "fonts", "Lato-Italic.ttf"): "Lato Italic",
+        os.path.join(internal, "fonts", "Lato-BoldItalic.ttf"): "Lato BoldItalic",
         # webserver 代码在 PYZ 里，磁盘上只能校验数据目录（resources/i18n）
         os.path.join(internal, "webserver", "i18n"): "webserver i18n",
         os.path.join(internal, "webserver", "resources"): "webserver resources",
@@ -153,12 +162,17 @@ def main(argv=None) -> int:
     })
     os.makedirs(args.dist, exist_ok=True)
     os.makedirs(args.work, exist_ok=True)
-    _run(
-        [sys.executable, "-m", "PyInstaller", os.path.join(REPO, "installer", "backend.spec"),
-         "--noconfirm", "--clean", "--distpath", args.dist, "--workpath", args.work],
-        env=env, cwd=REPO)
-    verify(os.path.join(args.dist, "mybooks-backend"),
-           require_myreader=not args.allow_missing_myreader)
+    applied = apply_patches(clone)
+    try:
+        _run(
+            [sys.executable, "-m", "PyInstaller", os.path.join(REPO, "installer", "backend.spec"),
+             "--noconfirm", "--clean", "--distpath", args.dist, "--workpath", args.work],
+            env=env, cwd=REPO)
+        verify(os.path.join(args.dist, "mybooks-backend"),
+               require_myreader=not args.allow_missing_myreader)
+    finally:
+        if applied:
+            revert_patches(clone, applied)
     return 0
 
 

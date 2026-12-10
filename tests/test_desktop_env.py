@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,7 @@ def _make_frozen_tree(tmp_path):
     _touch(str(bundle / "webserver" / "resources" / "index.html"), "<html></html>")
     _touch(str(bundle / "webserver" / "i18n" / "zh.json"), "{}")
     _touch(str(bundle / "system-plugins" / "cbz_meta_reader.zip"), b"zip")
+    _touch(str(bundle / "fonts" / "Lato-Regular.ttf"), b"font")
     _touch(str(bundle / "myreader-static" / "readerx" / "open.html"), "<html></html>")
     _touch(str(app / "calibre" / "calibre-server.exe"), b"exe")
     _touch(str(app / "calibre" / "calibredb.exe"), b"exe")
@@ -55,6 +57,7 @@ def test_resolve_layout_frozen(tmp_path):
         os.path.abspath(os.path.join(app, "calibre")))
     assert layout.ffmpeg_dir == os.path.abspath(os.path.join(app, "ffmpeg"))
     assert layout.html_dir == os.path.abspath(os.path.join(bundle, "app", "dist"))
+    assert layout.fonts_dir == os.path.abspath(os.path.join(bundle, "fonts"))
     assert layout.library_dir == os.path.abspath(str(lib))
     assert layout.system_plugins_dir == os.path.abspath(
         os.path.join(bundle, "system-plugins"))
@@ -230,3 +233,30 @@ def test_apply_env(tmp_path):
     assert env["CALIBRE_CONFIG_DIRECTORY"].endswith("calibre-config")
     assert env["PATH"].startswith(layout.calibre_dir)
     assert env["PYTHONUTF8"] == "1"
+
+
+def test_install_calibre_fonts(tmp_path):
+    src = tmp_path / "fonts"
+    src.mkdir()
+    (src / "Lato-Regular.ttf").write_bytes(b"font-v1")
+    (src / "OFL.txt").write_text("license", encoding="utf-8")
+    (src / "SOURCE.txt").write_text("ignored", encoding="utf-8")
+    data = tmp_path / "data"
+    layout = SimpleNamespace(fonts_dir=str(src), data_dir=str(data))
+
+    assert desktop_env.install_calibre_fonts(layout) == 2
+    target = data / "calibre-config" / "fonts"
+    assert (target / "Lato-Regular.ttf").read_bytes() == b"font-v1"
+    assert (target / "OFL.txt").read_text(encoding="utf-8") == "license"
+    assert not (target / "SOURCE.txt").exists()
+
+    # 同一份字体不重复复制
+    assert desktop_env.install_calibre_fonts(layout) == 0
+
+    # 大小变化时覆盖
+    (src / "Lato-Regular.ttf").write_bytes(b"font-v2-longer")
+    assert desktop_env.install_calibre_fonts(layout) == 1
+    assert (target / "Lato-Regular.ttf").read_bytes() == b"font-v2-longer"
+
+    layout.fonts_dir = str(tmp_path / "missing")
+    assert desktop_env.install_calibre_fonts(layout) == 0
