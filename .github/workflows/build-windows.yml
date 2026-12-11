@@ -249,11 +249,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
           Write-Output "INSTALLER_VERSION=$version" >> $env:GITHUB_ENV
 
+      - name: Package WSL2 migration tool
+        shell: pwsh
+        run: |
+          $out = "dist/migration-tool"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "tools/migrate-from-wsl2.ps1", "tools/migrate-from-wsl2.cmd", "docs/migrate-from-wsl2.md" $out
+          Compress-Archive -Path "$out\*" -DestinationPath "dist/MyBooks-WSL2-Migration.zip" -Force
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: MyBooks-Desktop-Setup-${{ env.INSTALLER_VERSION }}
           path: dist/installer/*.exe
+          retention-days: 14
+
+      - name: Upload WSL2 migration tool
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyBooks-WSL2-Migration
+          path: dist/MyBooks-WSL2-Migration.zip
           retention-days: 14
 
       - name: Publish GitHub release
@@ -264,7 +279,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $version = "$env:INSTALLER_VERSION"
-          gh release create $tag dist/installer/*.exe `
+          gh release create $tag dist/installer/*.exe dist/MyBooks-WSL2-Migration.zip `
             --title "MyBooks Desktop $version" `
             --prerelease --generate-notes `
             --repo "${{ github.repository }}"
